@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.popupclip.PopupClip</id>
+  <name>PopupClip</name>
+  <summary>Barra flotante de acciones instantáneas al seleccionar texto en GNOME</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="dev.popupclip">
+    <name>Avalos Lucas Seraín</name>
+  </developer>
+  <update_contact>avaloslucas@gmail.com</update_contact>
+  <description>
+    <p>
+      PopupClip es una aplicación ligera integrada al systray y al portapapeles de GNOME
+      (compatible con Wayland y XWayland). Al seleccionar cualquier texto en pantalla aparece
+      una mini barra flotante con acciones instantáneas: buscar en la web, copiar sin formato,
+      traducir en vivo, abrir enlaces y enviar texto secuencialmente a otras aplicaciones.
+    </p>
+  </description>
+  <launchable type="desktop-id">popupclip.desktop</launchable>
+  <releases>
+    <release version="1.0.0" date="2026-12-26">
+      <description>
+        <p>Versión inicial 1.0.0 con integración GNOME/Wayland/XWayland, traductor inline, envío secuencial y Nota de Recortes.</p>
+      </description>
+    </release>
+  </releases>
+</component>

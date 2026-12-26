@@ -1,0 +1,635 @@
+"""Comprehensive unit & UI/UX regression tests for PopupClip standalone app."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import tempfile
+import unittest
+from pathlib import Path
+
+from popupclip.actions import (
+    SCRATCHPAD_TARGET_ID,
+    ActionExecutor,
+    ScratchpadStore,
+    SendTarget,
+    _match_atspi_app_name,
+    interpolate_argv,
+    interpolate_template,
+    is_libreoffice_writer_target,
+    match_send_targets,
+)
+from popupclip.appimage_setup import (
+    clean_appimage_env,
+    get_integration_status,
+    patch_desktop_wm_class,
+    resolve_appimage_setup_bin,
+    sync_autostart_entry,
+)
+from popupclip.config import ConfigManager, is_app_excluded
+from popupclip.selection_monitor import validate_screen_point
+from popupclip.send_worker import (
+    _find_document_editable_in_tree,
+    _insert_into_atspi_editable,
+)
+from popupclip.text_analyzer import (
+    clean_plain_text,
+    extract_targets,
+    guess_language,
+    resolve_target_language,
+    truncate_preview,
+)
+from popupclip.translator import (
+    build_web_translate_url,
+    parse_deepl_response,
+    parse_google_response,
+    parse_libretranslate_response,
+)
+from popupclip.ui.prefs_window import _extract_lang_code
+from popupclip.updater import (
+    check_for_updates,
+    is_newer_version,
+    is_trusted_github_url,
+    normalize_version_display,
+    parse_expected_sha256,
+    select_appimage_asset,
+    select_checksum_asset,
+)
+
+
+class FakeClipboard:
+    def __init__(self):
+        self.last = ""
+
+    def copy_plain_text(self, text: str, **_kwargs) -> str:
+        self.last = clean_plain_text(text)
+        return self.last
+
+    def write_clipboard(self, text: str, **_kwargs) -> None:
+        self.last = text
+
+
+class FakeDesktopAppInfo:
+    def __init__(
+        self,
+        *,
+        supported_types: list[str],
+        supports_files: bool = False,
+        supports_uris: bool = True,
+        executable: str = "app",
+        name: str = "App",
+    ):
+        self._types = supported_types
+        self._supports_files = supports_files
+        self._supports_uris = supports_uris
+        self._exe = executable
+        self._name = name
+        self.launched_uris: list[str] = []
+        self.launched_files: list[str] = []
+        self.launched_empty_count: int = 0
+        self.last_ctx = None
+
+    def get_supported_types(self):
+        return self._types
+
+    def get_executable(self):
+        return self._exe
+
+    def get_name(self):
+        return self._name
+
+    def supports_files(self):
+        return self._supports_files
+
+    def supports_uris(self):
+        return self._supports_uris
+
+    def launch_uris(self, uris, ctx):
+        self.launched_uris.extend(uris)
+        self.last_ctx = ctx
+        return True
+
+    def launch(self, files, ctx):
+        self.last_ctx = ctx
+        if not files:
+            self.launched_empty_count += 1
+        else:
+            self.launched_files.extend([f.get_path() for f in files])
+        return True
+
+
+class TestTextAnalyzer(unittest.TestCase):
+    def test_clean_plain_text_including_ufffc(self):
+        dirty = "\uFEFF  Hola\u200B\u00A0mundo\uFFFC\r\nsegunda\u200D línea  \r\n"
+        self.assertEqual(clean_plain_text(dirty, trim=True, strip_newlines=False), "Hola mundo\nsegunda línea")
+        self.assertEqual(clean_plain_text(dirty, trim=True, strip_newlines=True), "Hola mundo segunda línea")
+
+    def test_extract_targets_urls_and_balanced_parens(self):
+        res = extract_targets(
+            "Mira https://es.wikipedia.org/wiki/GNOME_(entorno), (https://example.org/test), y www.gtk.org."
+        )
+        self.assertEqual(
+            res.urls,
+            [
+                "https://es.wikipedia.org/wiki/GNOME_(entorno)",
+                "https://example.org/test",
+                "https://www.gtk.org",
+            ],
+        )
+        self.assertEqual(res.primary_target.type, "url")
+
+    def test_extract_targets_bare_domain_email_path(self):
+        self.assertEqual(extract_targets("github.com/gnome/gtk").urls, ["https://github.com/gnome/gtk"])
+        self.assertEqual(extract_targets("version 2.5 is nice").urls, [])
+
+        email_res = extract_targets("Escribir a soporte@ejemplo.org ahora")
+        self.assertEqual(email_res.emails, ["soporte@ejemplo.org"])
+        self.assertEqual(email_res.primary_target.uri, "mailto:soporte@ejemplo.org")
+
+        path_res = extract_targets("/home/lucas/Proyectos/popupclip")
+        self.assertEqual(path_res.paths, ["/home/lucas/Proyectos/popupclip"])
+        self.assertEqual(path_res.primary_target.type, "path")
+
+    def test_truncate_preview(self):
+        self.assertEqual(truncate_preview("uno\ndos\ntres", 20), "uno dos tres")
+        self.assertEqual(truncate_preview("abcdefghijklmnopqrstuvwxyz", 10), "abcdefghi…")
+
+    def test_language_guess_and_auto_flip(self):
+        self.assertEqual(guess_language("¿Cómo estás hoy? Esto es una prueba."), "es")
+        self.assertEqual(guess_language("This is a quick test with the browser"), "en")
+        self.assertEqual(resolve_target_language("es", "es", "en"), "en")
+        self.assertEqual(resolve_target_language("en", "es", "en"), "es")
+        self.assertEqual(resolve_target_language("fr", "es", "en"), "es")
+        self.assertEqual(_extract_lang_code("es — Español"), "es")
+        self.assertEqual(_extract_lang_code("zh-CN — 中文"), "zh-CN")
+
+
+class TestConfigAndSecurity(unittest.TestCase):
+    def test_config_persistence_permissions_and_recents(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg = ConfigManager(cfg_path)
+            events: list[tuple[str, object]] = []
+            cfg.on_change(lambda k, v: events.append((k, v)))
+
+            cfg.set("search_engine", "duckduckgo")
+            self.assertEqual(events, [("search_engine", "duckduckgo")])
+            self.assertEqual(stat.S_IMODE(cfg_path.stat().st_mode), 0o600)
+
+            cfg.record_recent_send_target("writer.desktop")
+            cfg.record_recent_send_target("firefox.desktop")
+            cfg.record_recent_send_target("writer.desktop")
+            self.assertEqual(cfg.get("recent_send_targets"), ["writer.desktop", "firefox.desktop"])
+
+            reloaded = ConfigManager(cfg_path)
+            self.assertEqual(reloaded.get("search_engine"), "duckduckgo")
+            self.assertEqual(reloaded.get("recent_send_targets"), ["writer.desktop", "firefox.desktop"])
+
+    def test_shared_app_exclusion_matcher(self):
+        excluded = ["keepassxc", "Bitwarden", "popupclip"]
+        self.assertTrue(is_app_excluded("KeePassXC", excluded))
+        self.assertTrue(is_app_excluded("org.keepassxc.KeePassXC", excluded))
+        self.assertTrue(is_app_excluded("bitwarden", excluded))
+        self.assertFalse(is_app_excluded("google-chrome", excluded))
+
+    def test_validate_screen_point_rejects_sentinels(self):
+        self.assertIsNone(validate_screen_point(-2147483648, -2147483648))
+        self.assertIsNone(validate_screen_point(0, 0))
+        self.assertIsNone(validate_screen_point(-50, 100))
+
+
+class TestSequentialSendToAndUX(unittest.TestCase):
+    def test_scratchpad_sequential_append_and_clear(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = ScratchpadStore(Path(tmp) / "recortes.txt")
+            self.assertEqual(sp.count(), 0)
+            self.assertEqual(sp.append("Primer párrafo"), 1)
+            self.assertEqual(sp.append("Segundo párrafo"), 2)
+            content = sp.path.read_text(encoding="utf-8")
+            self.assertEqual(content, "Primer párrafo\n\nSegundo párrafo\n")
+            sp.clear()
+            self.assertEqual(sp.count(), 0)
+
+    def test_sequential_send_to_running_writer_never_spawns_second_instance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConfigManager(Path(tmp) / "config.json")
+            sp = ScratchpadStore(Path(tmp) / "recortes.txt")
+            executor = ActionExecutor(cfg, FakeClipboard(), original_gdk_backend=None, scratchpad=sp)
+
+            writer_app = FakeDesktopAppInfo(
+                supported_types=["text/plain", "application/rtf"],
+                supports_files=False,
+                supports_uris=True,
+                executable="libreoffice",
+                name="LibreOffice Writer",
+            )
+            target = SendTarget(
+                "app", "libreoffice-writer.desktop", "LibreOffice Writer", "", "writer", app_info=writer_app
+            )
+
+            # 1) First send when Writer is NOT open: launches ONCE with UNO socket enabled!
+            launched_uno_paths: list[Path] = []
+            executor._run_send_worker = lambda _t, _txt, _m: {"running": False, "inserted": False, "focused": False, "method": "none"}  # type: ignore[method-assign]
+            executor._launch_libreoffice_writer_with_uno = lambda p: (launched_uno_paths.append(p), True)[1]  # type: ignore[method-assign]
+            ok1, msg1 = executor.send_to_target(target, "Párrafo uno", send_mode="append")
+            self.assertTrue(ok1)
+            self.assertEqual(len(launched_uno_paths), 1)
+            self.assertEqual(launched_uno_paths[0].name, "recortes.txt")
+            self.assertIn("próximos envíos", msg1)
+
+            # 2) Second send when worker inserts via UNO / AT-SPI: pastes directly, ZERO new windows!
+            executor._run_send_worker = lambda _t, _txt, _m: {"running": True, "inserted": True, "focused": False, "method": "uno"}  # type: ignore[method-assign]
+            ok2, msg2 = executor.send_to_target(target, "Párrafo dos", send_mode="append")
+            self.assertTrue(ok2)
+            self.assertIn("Pegado secuencialmente", msg2)
+            self.assertEqual(len(launched_uno_paths), 1, "Must NOT launch another Writer instance!")
+
+            # 3) Third send when Writer IS open but worker couldn't insert: appends to Recortes, ZERO new windows!
+            executor._run_send_worker = lambda _t, _txt, _m: {"running": True, "inserted": False, "focused": True, "method": "atspi-focus"}  # type: ignore[method-assign]
+            ok3, msg3 = executor.send_to_target(target, "Párrafo tres", send_mode="append")
+            self.assertTrue(ok3)
+            self.assertIn("Recortes", msg3)
+            self.assertEqual(len(launched_uno_paths), 1, "Still must NOT launch another Writer instance!")
+            self.assertEqual(sp.count(), 2)
+
+    def test_send_worker_subprocess_executes_cleanly_without_hanging(self):
+        import subprocess
+        import sys
+
+        payload = {
+            "text": "Hola prueba worker",
+            "target": {"id": "nonexistent-app-xyz.desktop", "name": "NonexistentAppXYZ", "executable": "nope", "raw_name": "Nope"},
+            "mode": "append",
+            "is_writer": False,
+            "parent_pid": os.getpid(),
+        }
+        proc = subprocess.run(
+            [sys.executable, "-m", "popupclip.send_worker"],
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            timeout=3.0,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0)
+        res = json.loads(proc.stdout)
+        self.assertIn("running", res)
+        self.assertIn("inserted", res)
+        self.assertFalse(res["inserted"])
+
+    def test_atspi_tree_pruning_skips_toolbars_and_targets_last_paragraph(self):
+        import gi
+
+        gi.require_version("Atspi", "2.0")
+        from gi.repository import Atspi
+
+        class FakeStateSet:
+            def __init__(self, states):
+                self._s = set(states)
+
+            def contains(self, st):
+                return st in self._s
+
+        class FakeText:
+            def __init__(self, content):
+                self.content = content
+                self.caret = len(content)
+
+            def get_character_count(self):
+                return len(self.content)
+
+            def get_text(self, s, e):
+                return self.content[s:e]
+
+            def set_caret_offset(self, off):
+                self.caret = off
+
+        class FakeEditable:
+            def __init__(self, *, allow_insert=True):
+                self.allow_insert = allow_insert
+                self.inserts = []
+                self.pastes = []
+
+            def insert_text(self, pos, txt, length):
+                if not self.allow_insert:
+                    return False
+                self.inserts.append((pos, txt, length))
+                return True
+
+            def set_text_contents(self, _txt):
+                return False
+
+            def paste_text(self, pos):
+                self.pastes.append(pos)
+                return True
+
+        class FakeNode:
+            def __init__(self, role, *, children=None, states=None, text=None, ed=None):
+                self._role = role
+                self._children = children or []
+                self._states = FakeStateSet(states or [Atspi.StateType.SHOWING])
+                self._text = text
+                self._ed = ed
+
+            def get_role(self):
+                return self._role
+
+            def get_state_set(self):
+                return self._states
+
+            def get_child_count(self):
+                return len(self._children)
+
+            def get_child_at_index(self, i):
+                return self._children[i]
+
+            def get_text_iface(self):
+                return self._text
+
+            def get_editable_text_iface(self):
+                return self._ed
+
+        # Simulate LibreOffice Writer: massive ToolBar with 500 buttons + editable Font ComboBox BEFORE DocumentText!
+        toolbar_children = [FakeNode(Atspi.Role.PUSH_BUTTON) for _ in range(500)]
+        toolbar_children.append(
+            FakeNode(
+                Atspi.Role.COMBO_BOX,
+                states=[Atspi.StateType.SHOWING, Atspi.StateType.EDITABLE],
+                ed=FakeEditable(),
+            )
+        )
+        toolbar = FakeNode(Atspi.Role.TOOL_BAR, children=toolbar_children)
+
+        p1_ed = FakeEditable()
+        p2_ed = FakeEditable()
+        p1 = FakeNode(
+            Atspi.Role.PARAGRAPH,
+            states=[Atspi.StateType.SHOWING, Atspi.StateType.EDITABLE],
+            text=FakeText("Primero"),
+            ed=p1_ed,
+        )
+        p2 = FakeNode(
+            Atspi.Role.PARAGRAPH,
+            states=[Atspi.StateType.SHOWING, Atspi.StateType.EDITABLE],
+            text=FakeText("Último"),
+            ed=p2_ed,
+        )
+        doc = FakeNode(Atspi.Role.DOCUMENT_TEXT, children=[p1, p2])
+        root = FakeNode(Atspi.Role.APPLICATION, children=[toolbar, FakeNode(Atspi.Role.FRAME, children=[doc])])
+
+        found = _find_document_editable_in_tree(root)
+        self.assertIsNotNone(found)
+        node, ed, is_para = found
+        self.assertIs(node, p2, "Must select LAST paragraph in DocumentText, not toolbar or p1!")
+        self.assertTrue(is_para)
+
+        # Verify UTF-8 byte length is passed cleanly for Spanish accents
+        ok = _insert_into_atspi_editable(node, ed, "acción rápida", is_paragraph=True)
+        self.assertTrue(ok)
+        pos, chunk, length = p2_ed.inserts[0]
+        self.assertEqual(pos, len("Último"))
+        self.assertEqual(chunk, "\nacción rápida")
+        self.assertEqual(length, len(chunk.encode("utf-8")))
+
+        # Verify paste_text fallback when insert_text returns False
+        fallback_ed = FakeEditable(allow_insert=False)
+        fallback_node = FakeNode(Atspi.Role.PARAGRAPH, text=FakeText("abc"), ed=fallback_ed)
+        self.assertTrue(_insert_into_atspi_editable(fallback_node, fallback_ed, "nuevo", is_paragraph=True))
+        self.assertEqual(fallback_ed.pastes, [3])
+        self.assertTrue(is_libreoffice_writer_target(SendTarget("app", "libreoffice-writer.desktop", "LibreOffice Writer", "", "")))
+
+    def test_send_to_new_file_mode_and_focus_copy_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.environ["XDG_CACHE_HOME"] = tmp
+            try:
+                cfg = ConfigManager(Path(tmp) / "config.json")
+                executor = ActionExecutor(cfg, FakeClipboard(), original_gdk_backend=None)
+                editor = FakeDesktopAppInfo(supported_types=["text/plain"], supports_files=False, supports_uris=True)
+                target = SendTarget("app", "org.gnome.TextEditor.desktop", "Text Editor", "", "editor", app_info=editor)
+
+                executor._run_send_worker = lambda _t, _txt, _m: {"running": True, "inserted": False, "focused": True, "method": "atspi-focus"}  # type: ignore[method-assign]
+
+                ok_fc, msg_fc = executor.send_to_target(target, "solo pegar", send_mode="focus_copy")
+                self.assertTrue(ok_fc)
+                self.assertIn("Ctrl+V", msg_fc)
+                self.assertEqual(len(editor.launched_uris), 0)
+
+                ok_nf, _msg_nf = executor.send_to_target(target, "archivo aislado", send_mode="new_file")
+                self.assertTrue(ok_nf)
+                self.assertEqual(len(editor.launched_uris), 1)
+                self.assertIn("popupclip-", editor.launched_uris[0])
+            finally:
+                os.environ.pop("XDG_CACHE_HOME", None)
+
+    def test_firefox_and_chrome_open_tabs_and_never_hit_mailto(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConfigManager(Path(tmp) / "config.json")
+            executor = ActionExecutor(cfg, FakeClipboard(), original_gdk_backend=None)
+
+            firefox = FakeDesktopAppInfo(
+                supported_types=["x-scheme-handler/http", "x-scheme-handler/https", "x-scheme-handler/mailto"],
+                supports_uris=True,
+            )
+            ff_target = SendTarget("app", "firefox.desktop", "Firefox", "", "firefox", app_info=firefox)
+
+            ok1, msg1 = executor.send_to_target(ff_target, "gnome wayland")
+            self.assertTrue(ok1)
+            self.assertIn("pestaña", msg1)
+            self.assertEqual(firefox.launched_uris, ["https://www.google.com/search?q=gnome%20wayland"])
+
+            firefox.launched_uris.clear()
+            ok2, msg2 = executor.send_to_target(ff_target, "Abrir https://www.gnome.org/")
+            self.assertTrue(ok2)
+            self.assertIn("Enlace abierto", msg2)
+            self.assertEqual(firefox.launched_uris, ["https://www.gnome.org/"])
+
+    def test_recent_pinning_and_action_descriptions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConfigManager(Path(tmp) / "config.json")
+            sp = ScratchpadStore(Path(tmp) / "recortes.txt")
+            executor = ActionExecutor(cfg, FakeClipboard(), scratchpad=sp)
+
+            ff_info = FakeDesktopAppInfo(supported_types=["x-scheme-handler/http"])
+            wr_info = FakeDesktopAppInfo(supported_types=["text/plain"])
+            candidates = [
+                SendTarget("scratchpad", SCRATCHPAD_TARGET_ID, "Nota de Recortes", "", "recortes"),
+                SendTarget("app", "firefox.desktop", "Firefox", "", "firefox", app_info=ff_info),
+                SendTarget("app", "libreoffice-writer.desktop", "LibreOffice Writer", "", "writer", app_info=wr_info),
+            ]
+
+            ordered = match_send_targets(candidates, "", recent_ids=["libreoffice-writer.desktop"])
+            self.assertEqual(ordered[0].id, "libreoffice-writer.desktop")
+            self.assertEqual(ordered[1].id, SCRATCHPAD_TARGET_ID)
+
+            self.assertEqual(
+                executor.describe_action_for_target(candidates[1], "https://gnome.org", "append"),
+                "Abrir enlace en pestaña",
+            )
+            self.assertEqual(
+                executor.describe_action_for_target(candidates[1], "hola mundo", "append"),
+                "Buscar en nueva pestaña",
+            )
+            self.assertEqual(
+                executor.describe_action_for_target(candidates[2], "hola mundo", "append"),
+                "Pegar secuencialmente en el mismo documento",
+            )
+
+    def test_atspi_app_name_matching(self):
+        writer_info = FakeDesktopAppInfo(supported_types=["text/plain"], executable="libreoffice", name="LibreOffice Writer")
+        writer_target = SendTarget("app", "libreoffice-writer.desktop", "LibreOffice Writer", "", "", app_info=writer_info)
+        self.assertTrue(_match_atspi_app_name("soffice.bin", writer_target))
+        self.assertTrue(_match_atspi_app_name("LibreOffice", writer_target))
+        self.assertFalse(_match_atspi_app_name("firefox", writer_target))
+
+    def test_safe_argv_interpolation_with_quotes(self):
+        argv = interpolate_argv("my-note --title {text}", text='it\'s a "quoted" {encoded} note')
+        self.assertEqual(argv, ["my-note", "--title", 'it\'s a "quoted" {encoded} note'])
+        self.assertEqual(interpolate_template("obsidian://new?content={encoded}", encoded="a%20b"), "obsidian://new?content=a%20b")
+
+
+class TestTranslatorParsers(unittest.TestCase):
+    def test_metadata_version_and_about_icon(self):
+        from popupclip import __app_name__, __author__, __author_email__, __version__
+        from popupclip.ui.about_dialog import find_icon_path
+
+        version_file = (Path(__file__).resolve().parent.parent / "VERSION").read_text(encoding="utf-8").strip()
+        self.assertEqual(__app_name__, "PopupClip")
+        self.assertEqual(__version__, version_file)
+        self.assertEqual(__author__, "Avalos Lucas Seraín")
+        self.assertEqual(__author_email__, "avaloslucas@gmail.com")
+        icon = find_icon_path()
+        self.assertIsNotNone(icon)
+        self.assertTrue(icon.is_file())
+
+    def test_urls_and_parsers(self):
+        self.assertIn("translate.google.com", build_web_translate_url("hello", "es"))
+
+        g_res = parse_google_response(json.dumps([[["Hola mundo", "Hello world", None, None, 10]], None, "en"]), "es")
+        self.assertEqual((g_res.translated_text, g_res.source_lang), ("Hola mundo", "en"))
+
+        l_res = parse_libretranslate_response(
+            json.dumps({"translatedText": "Bonjour", "detectedLanguage": {"language": "en"}}), "fr"
+        )
+        self.assertEqual((l_res.translated_text, l_res.source_lang), ("Bonjour", "en"))
+
+        d_res = parse_deepl_response(
+            json.dumps({"translations": [{"detected_source_language": "EN", "text": "Hola"}]}), "es"
+        )
+        self.assertEqual((d_res.translated_text, d_res.source_lang), ("Hola", "en"))
+
+
+class TestAppImageSetupAndUpdater(unittest.TestCase):
+    def test_clean_appimage_env_and_resolve_setup_bin(self):
+        env = clean_appimage_env(
+            original_gdk_backend="wayland",
+            base_env={
+                "APPDIR": "/tmp/.mount_PopupClip_abc",
+                "APPIMAGE": "/home/lucas/AppImages/PopupClip.AppImage",
+                "GDK_BACKEND": "x11",
+                "PYTHONPATH": "/tmp/.mount_PopupClip_abc/usr/lib/popupclip:/opt/custom",
+                "XDG_DATA_DIRS": "/tmp/.mount_PopupClip_abc/usr/share:/usr/share",
+            },
+        )
+        self.assertNotIn("APPDIR", env)
+        self.assertNotIn("APPIMAGE", env)
+        self.assertEqual(env["GDK_BACKEND"], "wayland")
+        self.assertEqual(env["PYTHONPATH"], "/opt/custom")
+        self.assertEqual(env["XDG_DATA_DIRS"], "/usr/share")
+        self.assertIsNotNone(resolve_appimage_setup_bin())
+
+    def test_desktop_wmclass_patch_and_autostart_and_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            old_env = {k: os.environ.get(k) for k in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "APPIMAGE_DIR")}
+            os.environ["XDG_CONFIG_HOME"] = str(tmp_path / "cfg")
+            os.environ["XDG_DATA_HOME"] = str(tmp_path / "data")
+            os.environ["APPIMAGE_DIR"] = str(tmp_path / "AppImages")
+            try:
+                st0 = get_integration_status()
+                self.assertFalse(st0.installed)
+                self.assertFalse(st0.autostart_enabled)
+
+                sync_autostart_entry(True)
+                self.assertTrue(get_integration_status().autostart_enabled)
+                sync_autostart_entry(False)
+                self.assertFalse(get_integration_status().autostart_enabled)
+
+                apps_dir = tmp_path / "data" / "applications"
+                apps_dir.mkdir(parents=True, exist_ok=True)
+                appimages_dir = tmp_path / "AppImages"
+                appimages_dir.mkdir(parents=True, exist_ok=True)
+                fake_ai = appimages_dir / "PopupClip-1.0.0-x86_64.AppImage"
+                fake_ai.write_bytes(b"\x7fELFfake")
+                desktop = apps_dir / "appimage-setup-popupclip.desktop"
+                desktop.write_text(
+                    f"[Desktop Entry]\nType=Application\nName=PopupClip\nX-AppImage-Setup-File={fake_ai}\n",
+                    encoding="utf-8",
+                )
+                self.assertTrue(patch_desktop_wm_class(desktop))
+                self.assertIn("StartupWMClass=popupclip", desktop.read_text(encoding="utf-8"))
+                self.assertFalse(patch_desktop_wm_class(desktop))
+
+                st1 = get_integration_status()
+                self.assertTrue(st1.installed)
+                self.assertEqual(st1.installed_appimage_path, str(fake_ai))
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_updater_semver_assets_checksum_and_404_unpublished(self):
+        import urllib.error
+        from unittest.mock import patch
+
+        self.assertTrue(is_newer_version("1.0.0", "1.0.1"))
+        self.assertTrue(is_newer_version("1.0.0", "v1.1.0"))
+        self.assertTrue(is_newer_version("1.0.1-rc.1", "1.0.1"))
+        self.assertFalse(is_newer_version("1.0.0", "1.0.0"))
+        self.assertFalse(is_newer_version("1.2.0", "1.1.9"))
+        self.assertEqual(normalize_version_display("v1.2.3"), "1.2.3")
+
+        assets = [
+            {
+                "name": "PopupClip-1.1.0-arm64.AppImage",
+                "browser_download_url": "https://github.com/avaloslucas/popupclip/releases/download/v1.1.0/PopupClip-1.1.0-arm64.AppImage",
+                "size": 70000,
+            },
+            {
+                "name": "PopupClip-1.1.0-x86_64.AppImage",
+                "browser_download_url": "https://github.com/avaloslucas/popupclip/releases/download/v1.1.0/PopupClip-1.1.0-x86_64.AppImage",
+                "size": 75000,
+            },
+            {
+                "name": "PopupClip-1.1.0-x86_64.AppImage.sha256",
+                "browser_download_url": "https://github.com/avaloslucas/popupclip/releases/download/v1.1.0/PopupClip-1.1.0-x86_64.AppImage.sha256",
+                "size": 100,
+            },
+        ]
+        chosen = select_appimage_asset(assets)
+        self.assertIsNotNone(chosen)
+        self.assertEqual(chosen["name"], "PopupClip-1.1.0-x86_64.AppImage")
+        csum = select_checksum_asset(assets, chosen["name"])
+        self.assertIsNotNone(csum)
+        self.assertEqual(csum["name"], "PopupClip-1.1.0-x86_64.AppImage.sha256")
+
+        h = "6e6f762c5502348419314afacffc4402f8619565b4d11e61023dcc8b7d23f1f6"
+        self.assertEqual(parse_expected_sha256(f"{h}  dist/PopupClip-1.1.0-x86_64.AppImage\n", chosen["name"]), h)
+        self.assertTrue(is_trusted_github_url(chosen["browser_download_url"]))
+        self.assertFalse(is_trusted_github_url("https://evil.example.com/PopupClip.AppImage"))
+
+        # Graceful HTTP 404 when repo isn't published on GitHub yet
+        def fake_urlopen(_req, timeout=0):
+            raise urllib.error.HTTPError("https://api.github.com/...", 404, "Not Found", {}, None)
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            info = check_for_updates(current_version="1.0.0")
+            self.assertFalse(info.update_available)
+            self.assertFalse(info.repo_published)
+            self.assertIn("aún no tiene publicaciones", info.status_message)
+
+
+if __name__ == "__main__":
+    unittest.main()

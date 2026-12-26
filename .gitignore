@@ -1,0 +1,13 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Build & AppImage artifacts
+build/
+dist/
+
+# Local / OS files
+.DS_Store
+*.log
+*.tmp

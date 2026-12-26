@@ -1,0 +1,347 @@
+"""Inline floating translation popover with Spinner, Retry, Pin, Ctrl+C/Enter & crash-proof lifecycle."""
+
+from __future__ import annotations
+
+import time
+from typing import Callable
+
+import gi
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("GLib", "2.0")
+gi.require_version("Gtk", "3.0")
+gi.require_version("Pango", "1.0")
+from gi.repository import Gdk, GLib, Gtk, Pango
+
+from ..config import ConfigManager
+from ..translator import TranslationResult
+from .styles import clamp_to_monitor, make_transparent_window
+
+
+class TranslatePopover:
+    def __init__(
+        self,
+        config: ConfigManager,
+        *,
+        on_copy: Callable[[str, Callable[[], None]], None],
+        on_open_browser: Callable[[str, str, int], None],
+        on_swap: Callable[[str, TranslationResult], None],
+        on_retry: Callable[[str], None],
+        on_open_prefs: Callable[[int], None],
+        on_close: Callable[[], None],
+    ):
+        self._config = config
+        self._on_copy = on_copy
+        self._on_open_browser = on_open_browser
+        self._on_swap = on_swap
+        self._on_retry = on_retry
+        self._on_open_prefs = on_open_prefs
+        self._on_close = on_close
+
+        self._source_text = ""
+        self._last_result: TranslationResult | None = None
+        self._anchor_x = 0
+        self._anchor_y = 0
+        self._shown_at = 0.0
+        self._focus_out_timer_id = 0
+        self._copy_watchdog_id = 0
+        self._copying = False
+
+        self._win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+        self._win.set_title("PopupClip Traducción")
+        self._win.set_decorated(False)
+        self._win.set_skip_taskbar_hint(True)
+        self._win.set_skip_pager_hint(True)
+        self._win.set_keep_above(True)
+        self._win.set_type_hint(Gdk.WindowTypeHint.DIALOG)
+        self._win.set_resizable(False)
+        self._win.stick()
+        make_transparent_window(self._win)
+
+        self._container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self._container.get_style_context().add_class("popupclip-popover")
+        self._container.set_size_request(360, -1)
+
+        # Header
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        title = Gtk.Label(label="Traducción")
+        title.set_xalign(0)
+        title.get_style_context().add_class("popupclip-title")
+        header.pack_start(title, True, True, 0)
+
+        self._spinner = Gtk.Spinner()
+        header.pack_start(self._spinner, False, False, 0)
+
+        self._lang_badge = Gtk.Label(label="…")
+        self._lang_badge.get_style_context().add_class("popupclip-badge")
+        header.pack_start(self._lang_badge, False, False, 0)
+
+        self._pin_btn = Gtk.ToggleButton()
+        self._pin_btn.set_image(Gtk.Image.new_from_icon_name("view-pin-symbolic", Gtk.IconSize.MENU))
+        self._pin_btn.set_tooltip_text("Fijar ventana (no cerrar al cambiar de app)")
+        self._pin_btn.get_style_context().add_class("popupclip-small-btn")
+        header.pack_start(self._pin_btn, False, False, 0)
+
+        close_btn = Gtk.Button()
+        close_btn.set_image(Gtk.Image.new_from_icon_name("window-close-symbolic", Gtk.IconSize.MENU))
+        close_btn.get_style_context().add_class("popupclip-small-btn")
+        close_btn.connect("clicked", lambda _b: self.hide())
+        header.pack_start(close_btn, False, False, 0)
+        self._container.pack_start(header, False, False, 0)
+
+        # Scrollable body
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_propagate_natural_height(True)
+        scroll.set_max_content_height(240)
+
+        self._body_label = Gtk.Label(label="Traduciendo…")
+        self._body_label.set_line_wrap(True)
+        self._body_label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self._body_label.set_max_width_chars(48)
+        self._body_label.set_xalign(0)
+        self._body_label.set_yalign(0)
+        self._body_label.set_selectable(True)
+        self._body_label.get_style_context().add_class("popupclip-body-text")
+        scroll.add(self._body_label)
+        self._container.pack_start(scroll, True, True, 0)
+
+        # Footer buttons
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+
+        self._copy_btn = Gtk.Button(label="Copiar traducción")
+        self._copy_btn.get_style_context().add_class("popupclip-small-btn")
+        self._copy_btn.get_style_context().add_class("popupclip-primary-btn")
+        self._copy_btn.connect("clicked", self._handle_copy)
+        footer.pack_start(self._copy_btn, False, False, 0)
+
+        self._swap_btn = Gtk.Button(label="Invertir")
+        self._swap_btn.get_style_context().add_class("popupclip-small-btn")
+        self._swap_btn.connect("clicked", self._handle_swap)
+        footer.pack_start(self._swap_btn, False, False, 0)
+
+        self._retry_btn = Gtk.Button(label="Reintentar")
+        self._retry_btn.get_style_context().add_class("popupclip-small-btn")
+        self._retry_btn.connect("clicked", self._handle_retry)
+        footer.pack_start(self._retry_btn, False, False, 0)
+
+        self._prefs_btn = Gtk.Button(label="Preferencias")
+        self._prefs_btn.get_style_context().add_class("popupclip-small-btn")
+        self._prefs_btn.connect("clicked", self._handle_open_prefs)
+        footer.pack_start(self._prefs_btn, False, False, 0)
+
+        web_btn = Gtk.Button(label="Abrir web")
+        web_btn.get_style_context().add_class("popupclip-small-btn")
+        web_btn.connect("clicked", self._handle_open_web)
+        footer.pack_start(web_btn, False, False, 0)
+
+        self._container.pack_start(footer, False, False, 0)
+        self._win.add(self._container)
+
+        self._win.connect("delete-event", lambda _w, _e: (self.hide(), True)[1])
+        self._win.connect("key-press-event", self._on_key_press)
+        self._win.connect("focus-out-event", self._on_focus_out)
+
+    @property
+    def visible(self) -> bool:
+        return self._win.get_visible()
+
+    def _compute_next_swap_lang(self, prev: TranslationResult) -> str:
+        primary = str(self._config.get("translate_target_lang", "es") or "es").strip().lower()
+        secondary = str(self._config.get("translate_secondary_lang", "en") or "en").strip().lower()
+        cur = (prev.target_lang or "").strip().lower()
+        if cur == primary and secondary and secondary != primary:
+            return secondary
+        if cur == secondary and primary and primary != secondary:
+            return primary
+        return prev.source_lang if prev.source_lang and prev.source_lang != "auto" else primary
+
+    def show_loading(self, source_text: str, x: int, y: int, *, event_time: int = 0) -> None:
+        self._source_text = source_text
+        self._last_result = None
+        self._copying = False
+        self._anchor_x = x
+        self._anchor_y = y
+
+        self._set_loading_widgets()
+        self._present(event_time=event_time)
+
+    def _set_loading_widgets(self) -> None:
+        self._spinner.show()
+        self._spinner.start()
+        self._lang_badge.set_text("…")
+        ctx = self._body_label.get_style_context()
+        ctx.remove_class("popupclip-error-text")
+        ctx.add_class("popupclip-body-text")
+        self._body_label.set_text("Traduciendo…")
+        self._copy_btn.set_sensitive(False)
+        self._swap_btn.set_sensitive(False)
+        self._retry_btn.set_visible(False)
+        self._prefs_btn.set_visible(False)
+
+    def show_result(self, result: TranslationResult) -> None:
+        if not self.visible:
+            return
+        self._spinner.stop()
+        self._spinner.hide()
+        self._last_result = result
+        self._lang_badge.set_text(f"{result.source_lang.upper()} → {result.target_lang.upper()}")
+
+        ctx = self._body_label.get_style_context()
+        ctx.remove_class("popupclip-error-text")
+        ctx.add_class("popupclip-body-text")
+        self._body_label.set_text(result.translated_text)
+        self._body_label.select_region(0, 0)
+
+        has_text = bool(result.translated_text)
+        self._copy_btn.set_sensitive(has_text)
+        next_lang = self._compute_next_swap_lang(result)
+        self._swap_btn.set_label(f"→ {next_lang.upper()}")
+        self._swap_btn.set_sensitive(has_text)
+        self._retry_btn.set_visible(False)
+        self._prefs_btn.set_visible(False)
+        if has_text:
+            self._copy_btn.grab_focus()
+        pos_x, pos_y = self._compute_position_and_resize()
+        self._win.move(pos_x, pos_y)
+
+    def show_error(self, message: str) -> None:
+        if not self.visible:
+            return
+        self._spinner.stop()
+        self._spinner.hide()
+        self._last_result = None
+        self._lang_badge.set_text("ERROR")
+        ctx = self._body_label.get_style_context()
+        ctx.remove_class("popupclip-body-text")
+        ctx.add_class("popupclip-error-text")
+        self._body_label.set_text(message)
+        self._body_label.select_region(0, 0)
+
+        self._copy_btn.set_sensitive(False)
+        self._swap_btn.set_sensitive(False)
+        self._retry_btn.set_visible(True)
+        self._prefs_btn.set_visible("api" in message.lower() or "clave" in message.lower())
+        pos_x, pos_y = self._compute_position_and_resize()
+        self._win.move(pos_x, pos_y)
+
+    def _present(self, *, event_time: int = 0) -> None:
+        self._cancel_timers()
+        self._shown_at = time.monotonic()
+        self._container.show_all()
+        self._retry_btn.set_visible(False)
+        self._prefs_btn.set_visible(False)
+        pos_x, pos_y = self._compute_position_and_resize()
+        self._win.move(pos_x, pos_y)
+        self._win.show()
+        self._win.move(pos_x, pos_y)
+        ts = event_time if event_time else Gtk.get_current_event_time()
+        self._win.present_with_time(ts if ts else Gdk.CURRENT_TIME)
+
+    def _compute_position_and_resize(self) -> tuple[int, int]:
+        _min_req, nat_req = self._container.get_preferred_size()
+        width = max(368, nat_req.width + 8)
+        height = max(125, nat_req.height + 8)
+        self._win.resize(width, height)
+        return clamp_to_monitor(self._anchor_x, self._anchor_y, width, height, prefer_above=False)
+
+    def _on_focus_out(self, _w, _event) -> bool:
+        if self._pin_btn.get_active() or self._copying:
+            return False
+        elapsed = time.monotonic() - self._shown_at
+        delay = max(100, int((0.25 - elapsed) * 1000)) if elapsed < 0.25 else 100
+        if self._focus_out_timer_id:
+            GLib.source_remove(self._focus_out_timer_id)
+        self._focus_out_timer_id = GLib.timeout_add(delay, self._check_focus_lost)
+        return False
+
+    def _check_focus_lost(self) -> bool:
+        if self._pin_btn.get_active() or self._copying or not self.visible:
+            self._focus_out_timer_id = 0
+            return GLib.SOURCE_REMOVE
+        if Gtk.grab_get_current() is not None:
+            return GLib.SOURCE_CONTINUE
+        self._focus_out_timer_id = 0
+        if not self._win.has_toplevel_focus():
+            self.hide()
+        return GLib.SOURCE_REMOVE
+
+    def _cancel_timers(self) -> None:
+        if self._focus_out_timer_id:
+            GLib.source_remove(self._focus_out_timer_id)
+            self._focus_out_timer_id = 0
+        if self._copy_watchdog_id:
+            GLib.source_remove(self._copy_watchdog_id)
+            self._copy_watchdog_id = 0
+
+    def _handle_copy(self, _btn=None) -> None:
+        if self._copying or not (self._last_result and self._last_result.translated_text):
+            return
+        self._copying = True
+        self._copy_btn.set_sensitive(False)
+        text = self._last_result.translated_text
+
+        if self._copy_watchdog_id:
+            GLib.source_remove(self._copy_watchdog_id)
+        self._copy_watchdog_id = GLib.timeout_add(1500, lambda: (self.hide(), GLib.SOURCE_REMOVE)[1])
+
+        try:
+            self._on_copy(text, self.hide)
+        except Exception as exc:
+            print(f"[PopupClip] Translate copy error: {exc}")
+            self.hide()
+
+    def _handle_swap(self, _btn) -> None:
+        if self._source_text and self._last_result:
+            prev = self._last_result
+            self._set_loading_widgets()
+            self._on_swap(self._source_text, prev)
+
+    def _handle_retry(self, _btn) -> None:
+        if self._source_text:
+            self._set_loading_widgets()
+            self._on_retry(self._source_text)
+
+    def _handle_open_prefs(self, _btn) -> None:
+        ts = Gtk.get_current_event_time()
+        self.hide()
+        self._on_open_prefs(ts)
+
+    def _handle_open_web(self, _btn) -> None:
+        if self._source_text:
+            ts = Gtk.get_current_event_time()
+            default_lang = str(self._config.get("translate_target_lang", "es") or "es")
+            target = self._last_result.target_lang if self._last_result else default_lang
+            src = self._source_text
+            self.hide()
+            self._on_open_browser(src, target, ts)
+
+    def _on_key_press(self, _w, event) -> bool:
+        if event.keyval == Gdk.KEY_Escape:
+            self.hide()
+            return True
+        if event.keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and self._last_result:
+            self._handle_copy()
+            return True
+        if (event.state & Gdk.ModifierType.CONTROL_MASK) and event.keyval in (Gdk.KEY_c, Gdk.KEY_C):
+            bounds = self._body_label.get_selection_bounds()
+            if not bounds and self._last_result:
+                self._handle_copy()
+                return True
+        return False
+
+    def hide(self) -> None:
+        self._cancel_timers()
+        self._spinner.stop()
+        self._copying = False
+        self._pin_btn.set_active(False)
+        if self._win.get_visible():
+            self._win.hide()
+            display = Gdk.Display.get_default()
+            if display is not None:
+                display.flush()
+            self._on_close()
+
+    def destroy(self) -> None:
+        self._cancel_timers()
+        self._win.destroy()

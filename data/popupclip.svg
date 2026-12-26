@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3584e4"/>
+      <stop offset="100%" stop-color="#1c56a8"/>
+    </linearGradient>
+    <linearGradient id="pill" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#24242b"/>
+      <stop offset="100%" stop-color="#30303a"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded app tile -->
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#bg)"/>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="none" stroke="rgba(255,255,255,0.22)" stroke-width="2"/>
+
+  <!-- Clipboard sheet -->
+  <rect x="28" y="34" width="72" height="72" rx="12" fill="#ffffff" fill-opacity="0.95"/>
+  <!-- Clipboard top clip -->
+  <rect x="48" y="22" width="32" height="18" rx="6" fill="#dce9fc"/>
+  <circle cx="64" cy="31" r="3.5" fill="#1c56a8"/>
+
+  <!-- Highlighted text lines -->
+  <rect x="38" y="54" width="52" height="12" rx="4" fill="#99c1f1"/>
+  <rect x="38" y="73" width="42" height="7" rx="3.5" fill="#c0c6cf"/>
+  <rect x="38" y="86" width="32" height="7" rx="3.5" fill="#d5dae0"/>
+
+  <!-- Floating mini action pill above selection -->
+  <rect x="20" y="36" width="88" height="22" rx="11" fill="url(#pill)" stroke="rgba(255,255,255,0.28)" stroke-width="1.5"/>
+  <!-- Mini action dots/icons inside pill -->
+  <circle cx="38" cy="47" r="4" fill="#62a0ea"/>
+  <circle cx="55" cy="47" r="4" fill="#57e389"/>
+  <circle cx="72" cy="47" r="4" fill="#f9f06b"/>
+  <circle cx="89" cy="47" r="4" fill="#ff7800"/>
+</svg>
