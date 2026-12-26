@@ -17,6 +17,7 @@ from gi.repository import Gdk, GLib, Gtk
 
 from .. import __app_name__
 from ..appimage_setup import clean_appimage_env
+from ..i18n import tr
 from ..updater import UpdateInfo, UpdateProgress, download_and_install_update
 from .about_dialog import find_icon_path
 
@@ -67,7 +68,7 @@ class UpdateDialog(Gtk.Window):
         original_gdk_backend: str | None = None,
         parent: Gtk.Window | None = None,
     ):
-        super().__init__(title=f"Actualización disponible — {__app_name__}")
+        super().__init__(title=tr("Actualización disponible — {app}", "Update available — {app}", app=__app_name__))
         self._info = info
         self._on_open_url = on_open_url
         self._on_update_installed = on_update_installed
@@ -90,21 +91,25 @@ class UpdateDialog(Gtk.Window):
 
         header = Gtk.Label()
         header.set_markup(
-            f"<span size='large' weight='bold'>Nueva versión de {GLib.markup_escape_text(__app_name__)} disponible</span>"
+            f"<span size='large' weight='bold'>{GLib.markup_escape_text(tr('Nueva versión de {app} disponible', 'New version of {app} available', app=__app_name__))}</span>"
         )
         header.set_xalign(0)
         vbox.pack_start(header, False, False, 0)
 
         ver_lbl = Gtk.Label()
         ver_lbl.set_markup(
-            f"Versión actual: <b>v{GLib.markup_escape_text(info.current_version)}</b>  →  "
-            f"Nueva versión: <b>v{GLib.markup_escape_text(info.latest_version)}</b>"
+            tr(
+                "Versión actual: <b>v{cur}</b>  →  Nueva versión: <b>v{lat}</b>",
+                "Current version: <b>v{cur}</b>  →  New version: <b>v{lat}</b>",
+                cur=GLib.markup_escape_text(info.current_version),
+                lat=GLib.markup_escape_text(info.latest_version),
+            )
         )
         ver_lbl.set_xalign(0)
         vbox.pack_start(ver_lbl, False, False, 0)
 
         notes_lbl = Gtk.Label()
-        notes_lbl.set_markup("<b>Novedades de esta versión:</b>")
+        notes_lbl.set_markup(f"<b>{GLib.markup_escape_text(tr('Novedades de esta versión:', 'What’s new in this version:'))}</b>")
         notes_lbl.set_xalign(0)
         vbox.pack_start(notes_lbl, False, False, 0)
 
@@ -116,7 +121,7 @@ class UpdateDialog(Gtk.Window):
         notes_view.set_right_margin(8)
         notes_view.set_top_margin(6)
         notes_view.set_bottom_margin(6)
-        notes_text = info.release_notes or info.release_name or "Mejoras generales y correcciones."
+        notes_text = info.release_notes or info.release_name or tr("Mejoras generales y correcciones.", "General improvements and bug fixes.")
         notes_view.get_buffer().set_text(notes_text)
 
         scroll = Gtk.ScrolledWindow()
@@ -138,21 +143,21 @@ class UpdateDialog(Gtk.Window):
 
         footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
 
-        self._github_btn = Gtk.Button(label="Ver en GitHub")
+        self._github_btn = Gtk.Button(label=tr("Ver en GitHub", "View on GitHub"))
         self._github_btn.connect("clicked", lambda _b: self._on_open_url(self._info.release_url))
         footer.pack_start(self._github_btn, False, False, 0)
 
-        self._later_btn = Gtk.Button(label="Más tarde")
+        self._later_btn = Gtk.Button(label=tr("Más tarde", "Later"))
         self._later_btn.connect("clicked", lambda _b: self.destroy() if not self._busy else None)
         footer.pack_end(self._later_btn, False, False, 0)
 
         if info.can_auto_update and info.download_url:
-            self._update_btn = Gtk.Button(label=f"Actualizar ahora (v{info.latest_version})")
+            self._update_btn = Gtk.Button(label=tr("Actualizar ahora (v{v})", "Update now (v{v})", v=info.latest_version))
             self._update_btn.get_style_context().add_class("suggested-action")
             self._update_btn.connect("clicked", self._start_update)
             footer.pack_end(self._update_btn, False, False, 0)
         else:
-            self._update_btn = Gtk.Button(label="Descargar desde GitHub")
+            self._update_btn = Gtk.Button(label=tr("Descargar desde GitHub", "Download from GitHub"))
             self._update_btn.get_style_context().add_class("suggested-action")
             self._update_btn.connect("clicked", lambda _b: (self._on_open_url(self._info.release_url), self.destroy()))
             footer.pack_end(self._update_btn, False, False, 0)
@@ -178,7 +183,9 @@ class UpdateDialog(Gtk.Window):
         self._busy = True
         self._update_btn.set_sensitive(False)
         self._later_btn.set_sensitive(False)
-        self._status_lbl.set_text(f"Iniciando descarga de v{self._info.latest_version}…")
+        self._status_lbl.set_text(
+            tr("Iniciando descarga de v{v}…", "Starting download of v{v}…", v=self._info.latest_version)
+        )
         self._status_lbl.show()
         self._progress.set_fraction(0.0)
         self._progress.set_text("0%")
@@ -221,6 +228,6 @@ class UpdateDialog(Gtk.Window):
         self._later_btn.set_sensitive(True)
         self._progress.hide()
         self._status_lbl.set_markup(
-            f"<span foreground='#e01b24'>Error al actualizar: {GLib.markup_escape_text(message)}</span>"
+            f"<span foreground='#e01b24'>{GLib.markup_escape_text(tr('Error al actualizar: {msg}', 'Update error: {msg}', msg=message))}</span>"
         )
         self._status_lbl.show()

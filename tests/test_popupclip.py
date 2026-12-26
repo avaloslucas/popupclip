@@ -584,6 +584,38 @@ class TestConfigAndSecurity(unittest.TestCase):
         self.assertTrue(saw_doc3)
         self.assertFalse(scan_complete3)
 
+    def test_bilingual_i18n_switching_es_en_and_auto(self):
+        from popupclip.actions import build_search_url, get_builtin_actions, get_search_engines
+        from popupclip.i18n import get_language, resolve_language, set_language, tr
+
+        prev_lang = get_language()
+        try:
+            # Auto-detection from locale env vars
+            self.assertEqual(resolve_language("auto", env={"LANG": "en_US.UTF-8"}), "en")
+            self.assertEqual(resolve_language("auto", env={"LANG": "es_AR.UTF-8"}), "es")
+            self.assertEqual(resolve_language("auto", env={"LC_ALL": "en_GB.UTF-8", "LANG": "es_ES.UTF-8"}), "en")
+            self.assertEqual(resolve_language("auto", env={}), "es")
+            self.assertEqual(resolve_language("en", env={"LANG": "es_ES.UTF-8"}), "en")
+            self.assertEqual(resolve_language("es", env={"LANG": "en_US.UTF-8"}), "es")
+
+            # Live switch to English translates actions, search engines, and descriptions
+            set_language("en")
+            self.assertEqual(tr("Buscar", "Search"), "Search")
+            self.assertEqual(get_builtin_actions()["search"]["label"], "Search")
+            self.assertEqual(get_builtin_actions()["send-to"]["label"], "Send to…")
+            self.assertEqual(get_search_engines()["wikipedia"]["name"], "Wikipedia (EN)")
+            self.assertIn("en.wikipedia.org", build_search_url("gnome", "wikipedia"))
+
+            # Live switch back to Spanish
+            set_language("es")
+            self.assertEqual(tr("Buscar", "Search"), "Buscar")
+            self.assertEqual(get_builtin_actions()["search"]["label"], "Buscar")
+            self.assertEqual(get_builtin_actions()["send-to"]["label"], "Enviar a…")
+            self.assertEqual(get_search_engines()["wikipedia"]["name"], "Wikipedia (ES)")
+            self.assertIn("es.wikipedia.org", build_search_url("gnome", "wikipedia"))
+        finally:
+            set_language(prev_lang)
+
 
 class TestSequentialSendToAndUX(unittest.TestCase):
     def test_scratchpad_sequential_append_and_clear(self):

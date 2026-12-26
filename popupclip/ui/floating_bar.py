@@ -12,6 +12,7 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, GLib, Gtk
 
 from ..config import ConfigManager
+from ..i18n import tr
 from ..text_analyzer import ExtractedTargets
 from .styles import clamp_to_monitor, make_transparent_window
 
@@ -193,7 +194,7 @@ class FloatingBar:
 
         close_btn = Gtk.Button()
         close_btn.set_can_focus(False)
-        close_btn.set_tooltip_text("Cerrar barra (o clic derecho)")
+        close_btn.set_tooltip_text(tr("Cerrar barra (o clic derecho)", "Close bar (or right-click)"))
         close_btn.get_style_context().add_class("popupclip-close-btn")
         close_btn.set_image(Gtk.Image.new_from_icon_name("window-close-symbolic", Gtk.IconSize.MENU))
         close_btn.connect("clicked", lambda _b: self.hide())

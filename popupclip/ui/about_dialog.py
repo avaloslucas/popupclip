@@ -21,6 +21,7 @@ from .. import (
     __repo_url__,
     __version__,
 )
+from ..i18n import tr
 
 
 def find_icon_path() -> Path | None:
@@ -44,7 +45,12 @@ def show_about_dialog(parent: Gtk.Window | None = None, *, event_time: int = 0) 
     dialog = Gtk.AboutDialog(transient_for=parent, modal=False)
     dialog.set_program_name(__app_name__)
     dialog.set_version(__version__)
-    dialog.set_comments(__description__)
+    dialog.set_comments(
+        tr(
+            __description__,
+            "Floating action bar on text selection (web search, plain-text copy, instant translation, open links, and sequential send-to), integrated with GNOME, Wayland, XWayland, and the clipboard.",
+        )
+    )
     dialog.set_copyright(__copyright__)
     dialog.set_authors([f"{__author__} <{__author_email__}>"])
     dialog.set_website(__repo_url__)

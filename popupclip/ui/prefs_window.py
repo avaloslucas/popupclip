@@ -1,4 +1,4 @@
-"""Simplified GNOME-style Preferences window (3 clean tabs + collapsed Advanced sections)."""
+"""Simplified bilingual (ES/EN) GNOME-style Preferences window (3 clean tabs + collapsed Advanced)."""
 
 from __future__ import annotations
 
@@ -14,19 +14,13 @@ gi.require_version("Pango", "1.0")
 from gi.repository import Gdk, GLib, Gtk, Pango
 
 from .. import __app_name__, __repo_url__, __version__
-from ..actions import BUILTIN_ACTIONS, SEARCH_ENGINES
+from ..actions import BUILTIN_ACTIONS, get_builtin_actions, get_search_engines
 from ..appimage_setup import get_integration_status
 from ..config import ConfigManager
+from ..i18n import tr
 from ..selection_monitor import enable_accessibility, is_accessibility_enabled
 from ..updater import UpdateInfo
 from .about_dialog import show_about_dialog
-
-TRANSLATE_PROVIDERS = [
-    ("google", "Google Translate (predeterminado)"),
-    ("libretranslate", "LibreTranslate"),
-    ("deepl", "DeepL API"),
-    ("cli", "Comando local (CLI)"),
-]
 
 COMMON_LANGUAGES = [
     ("es", "es — Español"),
@@ -37,19 +31,6 @@ COMMON_LANGUAGES = [
     ("it", "it — Italiano"),
     ("ja", "ja — 日本語"),
     ("zh-CN", "zh-CN — 中文"),
-]
-
-SEND_MODES = [
-    ("uri", "Enlace URI (mailto:, obsidian://)"),
-    ("tempfile", "Archivo temporal ({file})"),
-    ("stdin", "Entrada estándar (stdin)"),
-    ("args", "Argumentos ({text} / {encoded})"),
-]
-
-SEQUENTIAL_MODES = [
-    ("append", "Acumular / pegar secuencialmente (recomendado)"),
-    ("focus_copy", "Copiar y enfocar app (Ctrl+V)"),
-    ("new_file", "Crear archivo .txt nuevo cada vez"),
 ]
 
 
@@ -78,7 +59,7 @@ class PreferencesWindow(Gtk.Window):
         is_checking_updates: Callable[[], bool] | None = None,
         is_install_busy: Callable[[], bool] | None = None,
     ):
-        super().__init__(title="Ajustes de PopupClip")
+        super().__init__(title=tr("Ajustes de PopupClip", "PopupClip Settings"))
         self._config = config
         self._on_accessibility_enabled = on_accessibility_enabled
         self._on_install_requested = on_install_requested
@@ -95,6 +76,7 @@ class PreferencesWindow(Gtk.Window):
         self._entry_timers: dict[str, tuple[int, str]] = {}
         self._refresh_callbacks: list[Callable[[], None]] = []
         self._system_refresh_callbacks: list[Callable[[], None]] = []
+        self._stack: Gtk.Stack | None = None
 
         self.set_default_size(540, 520)
         self.set_position(Gtk.WindowPosition.CENTER)
@@ -103,12 +85,27 @@ class PreferencesWindow(Gtk.Window):
         self.connect("key-press-event", self._on_key_press)
         self.connect("show", lambda _w: self.sync_from_config())
 
+        self._build_ui(active_tab="general")
+
+    def _build_ui(self, *, active_tab: str = "general") -> None:
+        self._flush_pending_entries()
+        self._refresh_callbacks.clear()
+        self._system_refresh_callbacks.clear()
+
+        old_child = self.get_child()
+        if old_child is not None:
+            self.remove(old_child)
+            old_child.destroy()
+
+        self.set_title(tr("Ajustes de PopupClip", "PopupClip Settings"))
+
         stack = Gtk.Stack()
         stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
         stack.set_transition_duration(120)
-        stack.add_titled(self._build_general_tab(), "general", "General")
-        stack.add_titled(self._build_actions_tab(), "actions", "Acciones")
-        stack.add_titled(self._build_system_tab(), "system", "Sistema")
+        stack.add_titled(self._build_general_tab(), "general", tr("General", "General"))
+        stack.add_titled(self._build_actions_tab(), "actions", tr("Acciones", "Actions"))
+        stack.add_titled(self._build_system_tab(), "system", tr("Sistema", "System"))
+        self._stack = stack
 
         switcher = Gtk.StackSwitcher()
         switcher.set_stack(stack)
@@ -119,12 +116,21 @@ class PreferencesWindow(Gtk.Window):
 
         about_btn = Gtk.Button()
         about_btn.set_image(Gtk.Image.new_from_icon_name("help-about-symbolic", Gtk.IconSize.BUTTON))
-        about_btn.set_tooltip_text(f"Acerca de {__app_name__}")
+        about_btn.set_tooltip_text(tr("Acerca de {app}", "About {app}", app=__app_name__))
         about_btn.connect("clicked", lambda _b: show_about_dialog(parent=self))
         header.pack_end(about_btn)
 
         self.set_titlebar(header)
         self.add(stack)
+        if self.get_visible():
+            self.show_all()
+        stack.set_visible_child_name(active_tab)
+        self.sync_from_config()
+
+    def rebuild_for_language(self) -> None:
+        """Rebuilds the Settings UI live when the user switches ES <-> EN without closing the window."""
+        current_tab = self._stack.get_visible_child_name() if self._stack is not None else "general"
+        self._build_ui(active_tab=current_tab or "general")
 
     def sync_from_config(self) -> None:
         self._syncing = True
@@ -351,11 +357,14 @@ class PreferencesWindow(Gtk.Window):
         a11y_banner.set_no_show_all(True)
 
         a11y_msg = Gtk.Label(
-            label="Activa la accesibilidad de GNOME para detectar texto seleccionado en Chrome y Firefox."
+            label=tr(
+                "Activa la accesibilidad de GNOME para detectar texto seleccionado en Chrome y Firefox.",
+                "Enable GNOME accessibility to detect selected text in Chrome and Firefox.",
+            )
         )
         a11y_msg.set_xalign(0)
         a11y_msg.set_line_wrap(True)
-        a11y_btn = Gtk.Button(label="Activar")
+        a11y_btn = Gtk.Button(label=tr("Activar", "Enable"))
         a11y_btn.get_style_context().add_class("suggested-action")
         a11y_btn.set_valign(Gtk.Align.CENTER)
 
@@ -372,7 +381,12 @@ class PreferencesWindow(Gtk.Window):
                 if self._on_accessibility_enabled:
                     self._on_accessibility_enabled()
             else:
-                a11y_msg.set_text("No se pudo activar automáticamente. Actívala en Configuración de GNOME → Accesibilidad.")
+                a11y_msg.set_text(
+                    tr(
+                        "No se pudo activar automáticamente. Actívala en Configuración de GNOME → Accesibilidad.",
+                        "Could not enable automatically. Turn it on in GNOME Settings → Accessibility.",
+                    )
+                )
 
         a11y_btn.connect("clicked", on_enable_a11y)
         a11y_banner.pack_start(a11y_msg, True, True, 0)
@@ -380,27 +394,64 @@ class PreferencesWindow(Gtk.Window):
         self._refresh_callbacks.append(refresh_a11y)
         page.pack_start(a11y_banner, False, False, 0)
 
-        # Comportamiento
-        beh_grid = self._make_group(page, "Comportamiento")
+        # Comportamiento / Behavior
+        beh_grid = self._make_group(page, tr("Comportamiento", "Behavior"))
         r = 0
-        r, _ = self._add_row(beh_grid, r, "PopupClip activo", self._make_switch("enabled"))
+        r, _ = self._add_row(beh_grid, r, tr("PopupClip activo", "PopupClip enabled"), self._make_switch("enabled"))
         r, _ = self._add_row(
             beh_grid,
             r,
-            "Mostrar al seleccionar texto",
+            tr("Mostrar al seleccionar texto", "Show when selecting text"),
             self._make_switch("trigger_on_primary"),
-            tooltip="La barra permanece visible mientras el texto siga seleccionado y se oculta al actuar o deseleccionar.",
+            tooltip=tr(
+                "La barra permanece visible mientras el texto siga seleccionado y se oculta al actuar o deseleccionar.",
+                "The bar stays visible while text remains selected and disappears upon action or deselection.",
+            ),
         )
-        r, _ = self._add_row(beh_grid, r, "Mostrar también al copiar (Ctrl+C)", self._make_switch("trigger_on_clipboard"))
+        r, _ = self._add_row(
+            beh_grid,
+            r,
+            tr("Mostrar también al copiar (Ctrl+C)", "Also show when copying (Ctrl+C)"),
+            self._make_switch("trigger_on_clipboard"),
+        )
 
-        # Barra flotante
-        bar_grid = self._make_group(page, "Barra flotante")
+        # Idioma de la app / App language (ES <-> EN live switch)
+        ui_lang_combo = Gtk.ComboBoxText()
+        ui_lang_combo.append("auto", tr("Automático (sistema)", "Automatic (system)"))
+        ui_lang_combo.append("es", "Español")
+        ui_lang_combo.append("en", "English")
+        ui_lang_combo.set_active_id(str(self._config.get("ui_language", "auto") or "auto"))
+        ui_lang_combo.connect(
+            "changed",
+            lambda w: None if self._syncing else self._config.set("ui_language", w.get_active_id() or "auto"),
+        )
+        self._refresh_callbacks.append(
+            lambda: ui_lang_combo.set_active_id(str(self._config.get("ui_language", "auto") or "auto"))
+        )
+        r, _ = self._add_row(
+            beh_grid,
+            r,
+            tr("Idioma de la aplicación", "Application language"),
+            ui_lang_combo,
+            tooltip=tr(
+                "Cambia la interfaz al instante entre Español e Inglés.",
+                "Instantly switches the interface between Spanish and English.",
+            ),
+        )
+
+        # Barra flotante / Floating bar
+        bar_grid = self._make_group(page, tr("Barra flotante", "Floating bar"))
         r = 0
-        r, _ = self._add_row(bar_grid, r, "Mostrar texto en los botones", self._make_switch("show_labels"))
+        r, _ = self._add_row(
+            bar_grid,
+            r,
+            tr("Mostrar texto en los botones", "Show text labels on buttons"),
+            self._make_switch("show_labels"),
+        )
 
         pos_combo = Gtk.ComboBoxText()
-        pos_combo.append("above", "Arriba del texto")
-        pos_combo.append("below", "Debajo del texto")
+        pos_combo.append("above", tr("Arriba del texto", "Above selection"))
+        pos_combo.append("below", tr("Debajo del texto", "Below selection"))
         pos_combo.set_active_id(str(self._config.get("position_mode", "above")))
         pos_combo.connect(
             "changed",
@@ -409,10 +460,10 @@ class PreferencesWindow(Gtk.Window):
         self._refresh_callbacks.append(
             lambda: pos_combo.set_active_id(str(self._config.get("position_mode", "above")))
         )
-        r, _ = self._add_row(bar_grid, r, "Posición de la barra", pos_combo)
+        r, _ = self._add_row(bar_grid, r, tr("Posición de la barra", "Bar position"), pos_combo)
 
-        # Inicio
-        start_grid = self._make_group(page, "Inicio")
+        # Inicio / Startup
+        start_grid = self._make_group(page, tr("Inicio", "Startup"))
         autostart_sw = Gtk.Switch()
         autostart_sw.set_halign(Gtk.Align.END)
         autostart_sw.set_valign(Gtk.Align.CENTER)
@@ -427,29 +478,55 @@ class PreferencesWindow(Gtk.Window):
 
         autostart_sw.connect("notify::active", on_autostart_active)
         self._system_refresh_callbacks.append(lambda: autostart_sw.set_active(get_integration_status().autostart_enabled))
-        self._add_row(start_grid, 0, "Iniciar al encender el equipo", autostart_sw)
+        self._add_row(start_grid, 0, tr("Iniciar al encender el equipo", "Start automatically at login"), autostart_sw)
 
         # Opciones avanzadas (collapsed by default)
-        adv_exp = Gtk.Expander(label="Opciones avanzadas")
+        adv_exp = Gtk.Expander(label=tr("Opciones avanzadas", "Advanced options"))
         adv_exp.set_expanded(False)
         adv_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         adv_box.set_margin_top(6)
-        adv_grid = self._make_group(adv_box, "Tiempos y límites")
+        adv_grid = self._make_group(adv_box, tr("Tiempos y límites", "Timing and limits"))
         r = 0
-        r, _ = self._add_row(adv_grid, r, "Espera tras seleccionar (ms)", self._make_spin("debounce_ms", 40, 1000, 20))
         r, _ = self._add_row(
             adv_grid,
             r,
-            "Ocultar por inactividad (seg, 0 = al deseleccionar)",
-            self._make_spin("auto_hide_ms", 0, 60, 1, scale=1000),
-            tooltip="Con 0 la barra permanece visible mientras el texto siga seleccionado.",
+            tr("Espera tras seleccionar (ms)", "Delay after selection (ms)"),
+            self._make_spin("debounce_ms", 40, 1000, 20),
         )
-        r, _ = self._add_row(adv_grid, r, "Mínimo de caracteres", self._make_spin("min_text_length", 1, 50, 1))
-        r, _ = self._add_row(adv_grid, r, "Máximo de caracteres", self._make_spin("max_text_length", 100, 50000, 200))
-        r, _ = self._add_row(adv_grid, r, "Elementos en «Recientes»", self._make_spin("clipboard_history_size", 0, 20, 1))
+        r, _ = self._add_row(
+            adv_grid,
+            r,
+            tr("Ocultar por inactividad (seg, 0 = al deseleccionar)", "Auto-hide timeout (sec, 0 = on deselect)"),
+            self._make_spin("auto_hide_ms", 0, 60, 1, scale=1000),
+            tooltip=tr(
+                "Con 0 la barra permanece visible mientras el texto siga seleccionado.",
+                "With 0 the bar stays visible as long as text remains selected.",
+            ),
+        )
+        r, _ = self._add_row(
+            adv_grid,
+            r,
+            tr("Mínimo de caracteres", "Minimum characters"),
+            self._make_spin("min_text_length", 1, 50, 1),
+        )
+        r, _ = self._add_row(
+            adv_grid,
+            r,
+            tr("Máximo de caracteres", "Maximum characters"),
+            self._make_spin("max_text_length", 100, 50000, 200),
+        )
+        r, _ = self._add_row(
+            adv_grid,
+            r,
+            tr("Elementos en «Recientes»", "Items in «Recent»"),
+            self._make_spin("clipboard_history_size", 0, 20, 1),
+        )
 
         tip = Gtk.Label(
-            label="Atajo manual opcional en GNOME: ejecuta tu AppImage de PopupClip con «--summon»."
+            label=tr(
+                "Atajo manual opcional en GNOME: ejecuta tu AppImage de PopupClip con «--summon».",
+                "Optional GNOME shortcut: run your PopupClip AppImage with «--summon».",
+            )
         )
         tip.set_line_wrap(True)
         tip.set_xalign(0)
@@ -460,13 +537,13 @@ class PreferencesWindow(Gtk.Window):
         page.pack_start(adv_exp, False, False, 0)
         return scroll
 
-    # ── Tab 2: Acciones ─────────────────────────────────────────────
+    # ── Tab 2: Acciones / Actions ───────────────────────────────────
 
     def _build_actions_tab(self) -> Gtk.Widget:
         scroll, page = self._make_scrolled_page()
 
         # Botones visibles en la barra
-        btn_grid = self._make_group(page, "Botones visibles en la barra")
+        btn_grid = self._make_group(page, tr("Botones visibles en la barra", "Visible bar buttons"))
 
         def toggle_action(aid: str, active: bool) -> None:
             if self._syncing:
@@ -480,7 +557,7 @@ class PreferencesWindow(Gtk.Window):
             self._config.set("enabled_actions", ordered)
 
         r = 0
-        for aid, info in BUILTIN_ACTIONS.items():
+        for aid, info in get_builtin_actions().items():
             sw = Gtk.Switch()
             sw.set_active(aid in (self._config.get("enabled_actions", list(BUILTIN_ACTIONS.keys())) or []))
             sw.set_halign(Gtk.Align.END)
@@ -493,18 +570,23 @@ class PreferencesWindow(Gtk.Window):
             )
             r, _ = self._add_row(btn_grid, r, info["label"], sw, icon_name=info.get("icon"))
 
-        # Búsqueda y traducción
-        st_grid = self._make_group(page, "Búsqueda y traducción")
+        # Búsqueda y traducción / Search & translation
+        st_grid = self._make_group(page, tr("Búsqueda y traducción", "Search and translation"))
         r = 0
         search_combo = Gtk.ComboBoxText()
-        for key, info in SEARCH_ENGINES.items():
+        for key, info in get_search_engines().items():
             search_combo.append(key, info["name"])
-        search_combo.append("custom", "Personalizado")
+        search_combo.append("custom", tr("Personalizado", "Custom"))
         search_combo.set_active_id(str(self._config.get("search_engine", "google")))
-        r, _ = self._add_row(st_grid, r, "Buscador", search_combo)
+        r, _ = self._add_row(st_grid, r, tr("Buscador", "Search engine"), search_combo)
 
         custom_url_entry = self._make_entry("custom_search_url")
-        r, custom_url_lbl = self._add_row(st_grid, r, "URL personalizada ({query})", custom_url_entry)
+        r, custom_url_lbl = self._add_row(
+            st_grid,
+            r,
+            tr("URL personalizada ({query})", "Custom URL ({query})"),
+            custom_url_entry,
+        )
         custom_url_lbl.set_no_show_all(True)
         custom_url_entry.set_no_show_all(True)
 
@@ -524,19 +606,32 @@ class PreferencesWindow(Gtk.Window):
             lambda: (search_combo.set_active_id(str(self._config.get("search_engine", "google"))), sync_search_visibility())
         )
 
-        r, _ = self._add_row(st_grid, r, "Idioma de traducción", self._make_lang_combo("translate_target_lang"))
         r, _ = self._add_row(
             st_grid,
             r,
-            "Idioma alternativo",
+            tr("Idioma de traducción", "Translation language"),
+            self._make_lang_combo("translate_target_lang"),
+        )
+        r, _ = self._add_row(
+            st_grid,
+            r,
+            tr("Idioma alternativo", "Fallback language"),
             self._make_lang_combo("translate_secondary_lang"),
-            tooltip="Si el texto ya está en tu idioma principal, traduce automáticamente a este.",
+            tooltip=tr(
+                "Si el texto ya está en tu idioma principal, traduce automáticamente a este.",
+                "If the selected text is already in your primary language, translates into this one.",
+            ),
         )
 
-        # Enviar a otras apps
-        send_grid = self._make_group(page, "Enviar a otras apps")
+        # Enviar a otras apps / Send to other apps
+        send_grid = self._make_group(page, tr("Enviar a otras apps", "Send to other apps"))
+        seq_modes = [
+            ("append", tr("Acumular / pegar secuencialmente (recomendado)", "Collect / paste sequentially (recommended)")),
+            ("focus_copy", tr("Copiar y enfocar app (Ctrl+V)", "Copy and focus app (Ctrl+V)")),
+            ("new_file", tr("Crear archivo .txt nuevo cada vez", "Create a new .txt file each time")),
+        ]
         mode_combo = Gtk.ComboBoxText()
-        for mid, mlabel in SEQUENTIAL_MODES:
+        for mid, mlabel in seq_modes:
             mode_combo.append(mid, mlabel)
         mode_combo.set_active_id(str(self._config.get("send_to_mode", "append")))
         mode_combo.connect(
@@ -547,46 +642,62 @@ class PreferencesWindow(Gtk.Window):
             lambda: mode_combo.set_active_id(str(self._config.get("send_to_mode", "append")))
         )
         r = 0
-        r, _ = self._add_row(send_grid, r, "Al enviar a editores", mode_combo)
+        r, _ = self._add_row(send_grid, r, tr("Al enviar a editores", "When sending to editors"), mode_combo)
 
-        clear_recents_btn = Gtk.Button(label="Limpiar")
+        clear_recents_btn = Gtk.Button(label=tr("Limpiar", "Clear"))
         clear_recents_btn.set_halign(Gtk.Align.END)
         clear_recents_btn.connect("clicked", lambda _b: self._config.set("recent_send_targets", []))
-        r, _ = self._add_row(send_grid, r, "Apps recientes en «Enviar a…»", clear_recents_btn)
+        r, _ = self._add_row(send_grid, r, tr("Apps recientes en «Enviar a…»", "Recent apps in «Send to…»"), clear_recents_btn)
 
         # Opciones avanzadas de Acciones (collapsed by default)
-        adv_exp = Gtk.Expander(label="Opciones avanzadas")
+        adv_exp = Gtk.Expander(label=tr("Opciones avanzadas", "Advanced options"))
         adv_exp.set_expanded(False)
         adv_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         adv_box.set_margin_top(6)
 
         # Copiar sin formato
-        copy_grid = self._make_group(adv_box, "Copiar sin formato")
+        copy_grid = self._make_group(adv_box, tr("Copiar sin formato", "Plain-text copy"))
         r = 0
-        r, _ = self._add_row(copy_grid, r, "Quitar espacios extremos", self._make_switch("trim_whitespace_on_copy"))
-        r, _ = self._add_row(copy_grid, r, "Convertir saltos de línea en espacios", self._make_switch("strip_newlines_on_copy"))
+        r, _ = self._add_row(
+            copy_grid,
+            r,
+            tr("Quitar espacios extremos", "Trim surrounding whitespace"),
+            self._make_switch("trim_whitespace_on_copy"),
+        )
+        r, _ = self._add_row(
+            copy_grid,
+            r,
+            tr("Convertir saltos de línea en espacios", "Convert line breaks to spaces"),
+            self._make_switch("strip_newlines_on_copy"),
+        )
 
         # Servicio de traducción
-        tr_grid = self._make_group(adv_box, "Servicio de traducción")
+        tr_grid = self._make_group(adv_box, tr("Servicio de traducción", "Translation service"))
         r = 0
+        providers = [
+            ("google", tr("Google Translate (predeterminado)", "Google Translate (default)")),
+            ("libretranslate", "LibreTranslate"),
+            ("deepl", "DeepL API"),
+            ("cli", tr("Comando local (CLI)", "Local command (CLI)")),
+        ]
         prov_combo = Gtk.ComboBoxText()
-        for pid, plabel in TRANSLATE_PROVIDERS:
+        for pid, plabel in providers:
             prov_combo.append(pid, plabel)
         prov_combo.set_active_id(str(self._config.get("translate_provider", "google")))
-        r, _ = self._add_row(tr_grid, r, "Proveedor", prov_combo)
+        r, _ = self._add_row(tr_grid, r, tr("Proveedor", "Provider"), prov_combo)
 
         api_url_entry = self._make_entry("translate_api_url")
-        r, api_url_lbl = self._add_row(tr_grid, r, "URL LibreTranslate", api_url_entry)
+        r, api_url_lbl = self._add_row(tr_grid, r, tr("URL LibreTranslate", "LibreTranslate URL"), api_url_entry)
         api_url_lbl.set_no_show_all(True)
         api_url_entry.set_no_show_all(True)
 
         api_key_entry = self._make_entry("translate_api_key", password=True)
-        r, api_key_lbl = self._add_row(tr_grid, r, "Clave API", api_key_entry)
+        r, api_key_lbl = self._add_row(tr_grid, r, tr("Clave API", "API Key"), api_key_entry)
         api_key_lbl.set_no_show_all(True)
         api_key_entry.set_no_show_all(True)
 
         cli_entry = self._make_entry("translate_cli_command")
-        r, cli_lbl = self._add_row(tr_grid, r, "Comando CLI ({target})", cli_entry)
+        r, cli_lbl = self._add_row(tr_grid, r, tr("Comando CLI ({target})", "CLI command ({target})"), cli_entry)
         cli_lbl.set_no_show_all(True)
         cli_entry.set_no_show_all(True)
 
@@ -614,7 +725,7 @@ class PreferencesWindow(Gtk.Window):
         # Destinos personalizados (URI / comandos)
         custom_outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         custom_hdr = Gtk.Label()
-        custom_hdr.set_markup("<b>Destinos personalizados (URI / comandos)</b>")
+        custom_hdr.set_markup(f"<b>{GLib.markup_escape_text(tr('Destinos personalizados (URI / comandos)', 'Custom targets (URI / commands)'))}</b>")
         custom_hdr.set_xalign(0)
         custom_outer.pack_start(custom_hdr, False, False, 0)
 
@@ -628,7 +739,7 @@ class PreferencesWindow(Gtk.Window):
                 ch.destroy()
             targets = list(self._config.get("send_to_targets", []) or [])
             if not targets:
-                empty = Gtk.Label(label="Sin destinos personalizados")
+                empty = Gtk.Label(label=tr("Sin destinos personalizados", "No custom targets"))
                 empty.set_xalign(0)
                 empty.set_margin_top(8)
                 empty.set_margin_bottom(8)
@@ -646,7 +757,7 @@ class PreferencesWindow(Gtk.Window):
                     lbl.set_xalign(0)
                     lbl.set_ellipsize(Pango.EllipsizeMode.END)
                     row.pack_start(lbl, True, True, 0)
-                    del_btn = Gtk.Button(label="Quitar")
+                    del_btn = Gtk.Button(label=tr("Quitar", "Remove"))
                     del_btn.connect("clicked", lambda _b, i=idx: remove_target(i))
                     row.pack_start(del_btn, False, False, 0)
                     targets_box.add(row)
@@ -663,15 +774,21 @@ class PreferencesWindow(Gtk.Window):
         self._refresh_callbacks.append(rebuild_targets)
         custom_outer.pack_start(targets_box, False, False, 0)
 
+        send_modes = [
+            ("uri", tr("Enlace URI (mailto:, obsidian://)", "URI scheme (mailto:, obsidian://)")),
+            ("tempfile", tr("Archivo temporal ({file})", "Temporary file ({file})")),
+            ("stdin", tr("Entrada estándar (stdin)", "Standard input (stdin)")),
+            ("args", tr("Argumentos ({text} / {encoded})", "Arguments ({text} / {encoded})")),
+        ]
         form = Gtk.Grid(column_spacing=8, row_spacing=8)
-        name_e = Gtk.Entry(placeholder_text="Nombre (ej. Obsidian)")
+        name_e = Gtk.Entry(placeholder_text=tr("Nombre (ej. Obsidian)", "Name (e.g. Obsidian)"))
         mode_c = Gtk.ComboBoxText()
-        for mid, mlabel in SEND_MODES:
+        for mid, mlabel in send_modes:
             mode_c.append(mid, mlabel)
         mode_c.set_active_id("uri")
-        cmd_e = Gtk.Entry(placeholder_text="Plantilla (ej. obsidian://new?content={encoded})")
+        cmd_e = Gtk.Entry(placeholder_text=tr("Plantilla (ej. obsidian://new?content={encoded})", "Template (e.g. obsidian://new?content={encoded})"))
         cmd_e.set_hexpand(True)
-        add_btn = Gtk.Button(label="Añadir")
+        add_btn = Gtk.Button(label=tr("Añadir", "Add"))
 
         def on_add_target(_w=None) -> None:
             name = name_e.get_text().strip()
@@ -706,7 +823,7 @@ class PreferencesWindow(Gtk.Window):
         page.pack_start(adv_exp, False, False, 0)
         return scroll
 
-    # ── Tab 3: Sistema ──────────────────────────────────────────────
+    # ── Tab 3: Sistema / System ─────────────────────────────────────
 
     def _build_system_tab(self) -> Gtk.Widget:
         scroll, page = self._make_scrolled_page()
@@ -714,12 +831,15 @@ class PreferencesWindow(Gtk.Window):
         # Apps ignoradas (privacidad)
         ex_outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         ex_hdr = Gtk.Label()
-        ex_hdr.set_markup("<b>Apps ignoradas</b>")
+        ex_hdr.set_markup(f"<b>{GLib.markup_escape_text(tr('Apps ignoradas', 'Ignored apps'))}</b>")
         ex_hdr.set_xalign(0)
         ex_outer.pack_start(ex_hdr, False, False, 0)
 
         ex_sub = Gtk.Label(
-            label="PopupClip no aparecerá en estas apps (los gestores de contraseñas vienen incluidos)."
+            label=tr(
+                "PopupClip no aparecerá en estas apps (los gestores de contraseñas vienen incluidos).",
+                "PopupClip will not appear in these apps (password managers are included by default).",
+            )
         )
         ex_sub.set_xalign(0)
         ex_sub.set_line_wrap(True)
@@ -743,7 +863,7 @@ class PreferencesWindow(Gtk.Window):
                 lbl = Gtk.Label(label=str(app))
                 lbl.set_xalign(0)
                 row.pack_start(lbl, True, True, 0)
-                del_btn = Gtk.Button(label="Quitar")
+                del_btn = Gtk.Button(label=tr("Quitar", "Remove"))
                 del_btn.connect("clicked", lambda _b, name=app: remove_app(name))
                 row.pack_start(del_btn, False, False, 0)
                 listbox.add(row)
@@ -765,8 +885,13 @@ class PreferencesWindow(Gtk.Window):
         ex_outer.pack_start(ex_scroll, False, False, 0)
 
         add_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        ex_entry = Gtk.Entry(placeholder_text="Nombre de app (ej. keepassxc, gnome-terminal, code)")
-        ex_add_btn = Gtk.Button(label="Añadir")
+        ex_entry = Gtk.Entry(
+            placeholder_text=tr(
+                "Nombre de app (ej. keepassxc, gnome-terminal, code)",
+                "App name (e.g. keepassxc, gnome-terminal, code)",
+            )
+        )
+        ex_add_btn = Gtk.Button(label=tr("Añadir", "Add"))
 
         def on_add_app(_w=None) -> None:
             val = ex_entry.get_text().strip()
@@ -787,7 +912,7 @@ class PreferencesWindow(Gtk.Window):
         page.pack_start(ex_outer, False, False, 0)
 
         # Instalación y actualizaciones
-        sys_grid = self._make_group(page, "Instalación y actualizaciones")
+        sys_grid = self._make_group(page, tr("Instalación y actualizaciones", "Installation and updates"))
         r = 0
 
         install_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -795,7 +920,7 @@ class PreferencesWindow(Gtk.Window):
         install_status_lbl = Gtk.Label()
         install_status_lbl.set_xalign(1)
         install_status_lbl.get_style_context().add_class("dim-label")
-        install_btn = Gtk.Button(label="Instalar")
+        install_btn = Gtk.Button(label=tr("Instalar", "Install"))
         install_box.pack_start(install_status_lbl, False, False, 0)
         install_box.pack_start(install_btn, False, False, 0)
 
@@ -818,41 +943,41 @@ class PreferencesWindow(Gtk.Window):
             ctx.remove_class("destructive-action")
 
             if st.installed:
-                where = st.installed_appimage_path or "menú del sistema"
-                install_status_lbl.set_text("Instalado ✓")
+                where = st.installed_appimage_path or tr("menú del sistema", "system menu")
+                install_status_lbl.set_text(tr("Instalado ✓", "Installed ✓"))
                 install_status_lbl.set_tooltip_text(where)
-                install_btn.set_label("Procesando…" if busy else "Desinstalar")
+                install_btn.set_label(tr("Procesando…", "Working…") if busy else tr("Desinstalar", "Uninstall"))
                 ctx.add_class("destructive-action")
                 install_btn.set_sensitive(not busy and st.appimage_setup_available)
             else:
                 if not st.appimage_setup_available:
-                    install_status_lbl.set_text("Sin instalador")
+                    install_status_lbl.set_text(tr("Sin instalador", "Installer unavailable"))
                 elif not st.can_install:
-                    install_status_lbl.set_text("Usa el .AppImage")
+                    install_status_lbl.set_text(tr("Usa el .AppImage", "Run the .AppImage"))
                 else:
-                    install_status_lbl.set_text("Modo portable")
+                    install_status_lbl.set_text(tr("Modo portable", "Portable mode"))
                 install_status_lbl.set_tooltip_text(st.current_binary_path)
-                install_btn.set_label("Instalando…" if busy else "Instalar")
+                install_btn.set_label(tr("Instalando…", "Installing…") if busy else tr("Instalar", "Install"))
                 ctx.add_class("suggested-action")
                 install_btn.set_sensitive(not busy and st.can_install)
 
         self._system_refresh_callbacks.append(refresh_install_ui)
-        r, _ = self._add_row(sys_grid, r, "Instalación en el sistema", install_box)
+        r, _ = self._add_row(sys_grid, r, tr("Instalación en el sistema", "System installation"), install_box)
         r, _ = self._add_row(
             sys_grid,
             r,
-            "Buscar actualizaciones al iniciar",
+            tr("Buscar actualizaciones al iniciar", "Check for updates on startup"),
             self._make_switch("check_updates_on_startup"),
         )
 
         upd_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         upd_box.set_halign(Gtk.Align.END)
-        check_upd_btn = Gtk.Button(label="Buscar ahora")
+        check_upd_btn = Gtk.Button(label=tr("Buscar ahora", "Check now"))
         check_upd_btn.connect(
             "clicked",
             lambda _b: self._on_check_updates_requested() if self._on_check_updates_requested else None,
         )
-        apply_upd_btn = Gtk.Button(label="Actualizar")
+        apply_upd_btn = Gtk.Button(label=tr("Actualizar", "Update"))
         apply_upd_btn.get_style_context().add_class("suggested-action")
         apply_upd_btn.set_no_show_all(True)
         apply_upd_btn.connect(
@@ -861,7 +986,7 @@ class PreferencesWindow(Gtk.Window):
         )
         upd_box.pack_start(check_upd_btn, False, False, 0)
         upd_box.pack_start(apply_upd_btn, False, False, 0)
-        r, _ = self._add_row(sys_grid, r, "Actualizaciones", upd_box)
+        r, _ = self._add_row(sys_grid, r, tr("Actualizaciones", "Updates"), upd_box)
 
         upd_status_lbl = Gtk.Label()
         upd_status_lbl.set_xalign(0)
@@ -876,13 +1001,18 @@ class PreferencesWindow(Gtk.Window):
             status_txt = (
                 self._get_update_status_text()
                 if self._get_update_status_text
-                else f"Versión actual: v{__version__} · {__repo_url__}"
+                else tr(
+                    "Versión actual: v{v} · {url}",
+                    "Current version: v{v} · {url}",
+                    v=__version__,
+                    url=__repo_url__,
+                )
             )
-            check_upd_btn.set_label("Buscando…" if checking else "Buscar ahora")
+            check_upd_btn.set_label(tr("Buscando…", "Checking…") if checking else tr("Buscar ahora", "Check now"))
             check_upd_btn.set_sensitive(not checking)
             upd_status_lbl.set_text(status_txt)
             if info is not None and info.update_available:
-                apply_upd_btn.set_label(f"Actualizar a v{info.latest_version}")
+                apply_upd_btn.set_label(tr("Actualizar a v{v}", "Update to v{v}", v=info.latest_version))
                 apply_upd_btn.set_visible(True)
             else:
                 apply_upd_btn.set_visible(False)
@@ -890,8 +1020,8 @@ class PreferencesWindow(Gtk.Window):
         self._system_refresh_callbacks.append(refresh_update_ui)
 
         # Información (compact footer)
-        info_grid = self._make_group(page, "Información")
-        about_btn = Gtk.Button(label="Acerca de…")
+        info_grid = self._make_group(page, tr("Información", "Information"))
+        about_btn = Gtk.Button(label=tr("Acerca de…", "About…"))
         about_btn.set_halign(Gtk.Align.END)
         about_btn.connect("clicked", lambda _b: show_about_dialog(parent=self))
         self._add_row(info_grid, 0, f"{__app_name__} v{__version__}", about_btn)

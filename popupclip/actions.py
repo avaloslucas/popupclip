@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import ConfigManager, default_scratchpad_path
+from .i18n import get_language, tr
 from .send_worker import (
     UNO_PORT,
     _match_atspi_app_name as _worker_match_atspi_name,
@@ -99,9 +100,69 @@ class SendTarget:
     is_recent: bool = False
 
 
+def get_search_engines() -> dict[str, dict[str, str]]:
+    """Returns localized search engines (adapting Wikipedia to active UI language)."""
+    engines = {k: dict(v) for k, v in SEARCH_ENGINES.items()}
+    if get_language() == "en":
+        engines["wikipedia"] = {
+            "name": "Wikipedia (EN)",
+            "template": "https://en.wikipedia.org/w/index.php?search={query}",
+        }
+    return engines
+
+
+def get_builtin_actions() -> dict[str, dict[str, Any]]:
+    """Returns localized built-in action metadata."""
+    return {
+        "search": {
+            "id": "search",
+            "label": tr("Buscar", "Search"),
+            "icon": "edit-find-symbolic",
+            "tooltip": tr("Buscar texto seleccionado en la web", "Search selected text on the web"),
+        },
+        "copy-plain": {
+            "id": "copy-plain",
+            "label": tr("Sin formato", "Plain copy"),
+            "icon": "edit-copy-symbolic",
+            "tooltip": tr(
+                "Copiar texto plano limpio al portapapeles de GNOME",
+                "Copy clean plain text to the GNOME clipboard",
+            ),
+        },
+        "translate": {
+            "id": "translate",
+            "label": tr("Traducir", "Translate"),
+            "icon": "preferences-desktop-locale-symbolic",
+            "tooltip": tr(
+                "Traducir instantáneamente en un panel flotante",
+                "Translate instantly in a floating panel",
+            ),
+        },
+        "open-link": {
+            "id": "open-link",
+            "label": tr("Abrir enlace", "Open link"),
+            "icon": "web-browser-symbolic",
+            "tooltip": tr(
+                "Abrir enlace, correo o ruta detectada",
+                "Open detected link, email, or path",
+            ),
+        },
+        "send-to": {
+            "id": "send-to",
+            "label": tr("Enviar a…", "Send to…"),
+            "icon": "send-to-symbolic",
+            "tooltip": tr(
+                "Escribe el nombre de cualquier app para enviar o acumular el texto",
+                "Type any app name to send or collect the selected text",
+            ),
+        },
+    }
+
+
 def build_search_url(text: str, engine: str = "google", custom_template: str = "") -> str:
     encoded = urllib.parse.quote((text or "").strip(), safe="")
-    template = SEARCH_ENGINES.get(engine, SEARCH_ENGINES["google"])["template"]
+    engines = get_search_engines()
+    template = engines.get(engine, engines["google"])["template"]
     if engine == "custom" and custom_template and "{query}" in custom_template:
         template = custom_template.strip()
     return template.replace("{query}", encoded)
@@ -377,12 +438,13 @@ class ActionExecutor:
             return {"running": False, "inserted": False, "focused": False, "method": "error", "detail": str(exc)}
 
     def get_actions_for_selection(self, targets: ExtractedTargets) -> list[dict[str, Any]]:
+        localized_actions = get_builtin_actions()
         configured = self._config.get("enabled_actions", list(BUILTIN_ACTIONS.keys())) or list(BUILTIN_ACTIONS.keys())
         has_links = bool(targets and targets.all)
         result: list[dict[str, Any]] = []
 
         for action_id in configured:
-            base = BUILTIN_ACTIONS.get(action_id)
+            base = localized_actions.get(action_id)
             if not base:
                 continue
             item = dict(base)
@@ -391,13 +453,13 @@ class ActionExecutor:
                     continue
                 primary = targets.primary_target
                 if primary and primary.type == "email":
-                    item["label"] = "Enviar correo"
+                    item["label"] = tr("Enviar correo", "Send email")
                     item["icon"] = "mail-send-symbolic"
                 elif primary and primary.type == "path":
-                    item["label"] = "Abrir ruta"
+                    item["label"] = tr("Abrir ruta", "Open path")
                     item["icon"] = "folder-open-symbolic"
                 elif len(targets.all) > 1:
-                    item["label"] = f"Abrir ({len(targets.all)})"
+                    item["label"] = tr("Abrir ({n})", "Open ({n})", n=len(targets.all))
                 item["highlight"] = True
             result.append(item)
 
@@ -504,31 +566,39 @@ class ActionExecutor:
     ) -> str:
         if target.kind == "scratchpad":
             count = self._scratchpad.count()
-            return f"Acumular en Nota de Recortes ({count} guardados)" if count else "Acumular textos seguidos en vivo"
+            return (
+                tr("Acumular en Nota de Recortes ({n} guardados)", "Collect in Clippings Note ({n} saved)", n=count)
+                if count
+                else tr("Acumular textos seguidos en vivo", "Collect snippets live sequentially")
+            )
         if target.kind == "custom":
             labels = {
-                "uri": "Abrir enlace URI",
-                "tempfile": "Abrir archivo temporal",
-                "stdin": "Enviar por entrada estándar",
-                "args": "Ejecutar comando",
+                "uri": tr("Abrir enlace URI", "Open URI link"),
+                "tempfile": tr("Abrir archivo temporal", "Open temporary file"),
+                "stdin": tr("Enviar por entrada estándar", "Send via standard input"),
+                "args": tr("Ejecutar comando", "Run command"),
             }
-            return labels.get(target.mode, "Acción personalizada")
+            return labels.get(target.mode, tr("Acción personalizada", "Custom action"))
 
         app = target.app_info
         supported = set(app.get_supported_types() or []) if app and hasattr(app, "get_supported_types") else set()
         is_browser = bool(supported & BROWSER_MIMES)
 
         if is_browser:
-            return "Abrir enlace en pestaña" if extract_targets(source_text).urls else "Buscar en nueva pestaña"
+            return (
+                tr("Abrir enlace en pestaña", "Open link in tab")
+                if extract_targets(source_text).urls
+                else tr("Buscar en nueva pestaña", "Search in new tab")
+            )
         if "x-scheme-handler/mailto" in supported:
-            return "Redactar correo con texto"
+            return tr("Redactar correo con texto", "Compose email with text")
         if send_mode == "focus_copy":
-            return "Copiar y enfocar app (Ctrl+V)"
+            return tr("Copiar y enfocar app (Ctrl+V)", "Copy and focus app (Ctrl+V)")
         if send_mode == "new_file" and (supported & TEXT_EDITOR_MIMES):
-            return "Abrir en nuevo archivo .txt"
+            return tr("Abrir en nuevo archivo .txt", "Open in new .txt file")
         if supported & TEXT_EDITOR_MIMES:
-            return "Pegar secuencialmente en el mismo documento"
-        return "Copiar y enfocar app (Ctrl+V)"
+            return tr("Pegar secuencialmente en el mismo documento", "Paste sequentially in the same document")
+        return tr("Copiar y enfocar app (Ctrl+V)", "Copy and focus app (Ctrl+V)")
 
     def get_send_to_candidates(self) -> list[SendTarget]:
         from gi.repository import Gio
@@ -538,9 +608,13 @@ class ActionExecutor:
         scratchpad_item = SendTarget(
             kind="scratchpad",
             id=SCRATCHPAD_TARGET_ID,
-            name="Nota de Recortes (en vivo)",
-            subtitle=f"{count} fragmentos acumulados" if count else "Acumula textos seguidos sin abrir ventanas",
-            keywords="recortes nota notas scratchpad acumular pegar lista clipboard",
+            name=tr("Nota de Recortes (en vivo)", "Clippings Note (live)"),
+            subtitle=(
+                tr("{n} fragmentos acumulados", "{n} snippets collected", n=count)
+                if count
+                else tr("Acumula textos seguidos sin abrir ventanas", "Collect snippets without opening windows")
+            ),
+            keywords="recortes nota notas clippings notes scratchpad acumular collect pegar paste lista clipboard",
             icon_name="document-edit-symbolic",
             is_recent=SCRATCHPAD_TARGET_ID in recent_ids,
         )
@@ -560,7 +634,7 @@ class ActionExecutor:
                     kind="custom",
                     id=tid,
                     name=name,
-                    subtitle=f"Personalizado ({mode})",
+                    subtitle=tr("Personalizado ({mode})", "Custom ({mode})", mode=mode),
                     keywords=f"{name} {cmd} {mode}".lower(),
                     icon_name=str(raw.get("icon", "send-to-symbolic") or "send-to-symbolic"),
                     mode=mode,
@@ -661,7 +735,14 @@ class ActionExecutor:
 
         if target.kind == "scratchpad":
             count = self._scratchpad.append(text)
-            on_done(True, f"Añadido a Nota de Recortes ({count} fragmentos) ✓")
+            on_done(
+                True,
+                tr(
+                    "Añadido a Nota de Recortes ({n} fragmentos) ✓",
+                    "Added to Clippings Note ({n} snippets) ✓",
+                    n=count,
+                ),
+            )
             return
         if target.kind == "custom":
             ok, msg = self._send_custom(target, text, event_time=event_time)
@@ -701,7 +782,11 @@ class ActionExecutor:
 
         if target.kind == "scratchpad":
             count = self._scratchpad.append(text)
-            return True, f"Añadido a Nota de Recortes ({count} fragmentos) ✓"
+            return True, tr(
+                "Añadido a Nota de Recortes ({n} fragmentos) ✓",
+                "Added to Clippings Note ({n} snippets) ✓",
+                n=count,
+            )
         if target.kind == "custom":
             return self._send_custom(target, text, event_time=event_time)
 
@@ -712,7 +797,7 @@ class ActionExecutor:
         worker_res = self._run_send_worker(target, text, mode)
         result: list[tuple[bool, str]] = []
         self._finish_desktop_dispatch(target, text, mode, event_time, worker_res, lambda ok, msg: result.append((ok, msg)))
-        return result[0] if result else (False, "Error inesperado al enviar.")
+        return result[0] if result else (False, tr("Error inesperado al enviar.", "Unexpected error while sending."))
 
     def _try_fast_desktop_dispatch(
         self,
@@ -726,7 +811,7 @@ class ActionExecutor:
 
         app = target.app_info
         if app is None:
-            return False, "Aplicación no disponible."
+            return False, tr("Aplicación no disponible.", "Application unavailable.")
 
         ctx = self._create_launch_context(event_time)
         supported = set(app.get_supported_types() or []) if hasattr(app, "get_supported_types") else set()
@@ -738,7 +823,7 @@ class ActionExecutor:
             if targets.urls:
                 try:
                     app.launch_uris(targets.urls[:5], ctx)
-                    return True, f"Enlace abierto en pestaña de {target.name}"
+                    return True, tr("Enlace abierto en pestaña de {name}", "Link opened in {name} tab", name=target.name)
                 except Exception:
                     pass
             engine = str(self._config.get("search_engine", "google") or "google")
@@ -746,7 +831,7 @@ class ActionExecutor:
             search_url = build_search_url(text, engine, custom_url)
             try:
                 app.launch_uris([search_url], ctx)
-                return True, f"Buscado en nueva pestaña de {target.name}"
+                return True, tr("Buscado en nueva pestaña de {name}", "Searched in new {name} tab", name=target.name)
             except Exception:
                 pass
 
@@ -754,7 +839,7 @@ class ActionExecutor:
         if "x-scheme-handler/mailto" in supported and not is_browser and app.supports_uris():
             try:
                 app.launch_uris([f"mailto:?body={urllib.parse.quote(text, safe='')}"], ctx)
-                return True, f"Enviado a {target.name}"
+                return True, tr("Enviado a {name}", "Sent to {name}", name=target.name)
             except Exception:
                 pass
 
@@ -768,7 +853,7 @@ class ActionExecutor:
                     app.launch_uris([gfile.get_uri()], ctx)
                 else:
                     app.launch([gfile], ctx)
-                return True, f"Nuevo archivo abierto en {target.name}"
+                return True, tr("Nuevo archivo abierto en {name}", "New file opened in {name}", name=target.name)
             except Exception:
                 pass
 
@@ -800,33 +885,57 @@ class ActionExecutor:
 
         if send_mode == "focus_copy":
             if running:
-                on_done(True, f"Copiado — pulsa Ctrl+V en {target.name}")
+                on_done(True, tr("Copiado — pulsa Ctrl+V en {name}", "Copied — press Ctrl+V in {name}", name=target.name))
                 return
             try:
                 app.launch([], ctx)
-                on_done(True, f"{target.name} enfocado — pulsa Ctrl+V para pegar")
+                on_done(
+                    True,
+                    tr("{name} enfocado — pulsa Ctrl+V para pegar", "{name} focused — press Ctrl+V to paste", name=target.name),
+                )
             except Exception as exc:
-                on_done(False, f"No se pudo abrir {target.name}: {exc}")
+                on_done(False, tr("No se pudo abrir {name}: {err}", "Could not open {name}: {err}", name=target.name, err=exc))
             return
 
         if send_mode == "append":
             if inserted:
-                on_done(True, f"Pegado secuencialmente en {target.name} ✓")
+                on_done(
+                    True,
+                    tr("Pegado secuencialmente en {name} ✓", "Pasted sequentially into {name} ✓", name=target.name),
+                )
                 return
 
             if running:
                 if accepts_text_doc:
                     count = self._scratchpad.append(text)
-                    on_done(True, f"Guardado en Recortes ({count}) y en portapapeles — Ctrl+V en {target.name}")
+                    on_done(
+                        True,
+                        tr(
+                            "Guardado en Recortes ({n}) y en portapapeles — Ctrl+V en {name}",
+                            "Saved to Clippings ({n}) and clipboard — Ctrl+V in {name}",
+                            n=count,
+                            name=target.name,
+                        ),
+                    )
                 else:
-                    on_done(True, f"Texto en portapapeles — pulsa Ctrl+V en {target.name}")
+                    on_done(
+                        True,
+                        tr("Texto en portapapeles — pulsa Ctrl+V en {name}", "Text in clipboard — press Ctrl+V in {name}", name=target.name),
+                    )
                 return
 
             # App is NOT running yet: launch ONCE!
             if is_writer:
                 self._scratchpad.append(text)
                 if self._launch_libreoffice_writer_with_uno(self._scratchpad.path):
-                    on_done(True, f"Abierto en {target.name} (los próximos envíos se pegarán aquí seguido)")
+                    on_done(
+                        True,
+                        tr(
+                            "Abierto en {name} (los próximos envíos se pegarán aquí seguido)",
+                            "Opened in {name} (next snippets will paste sequentially here)",
+                            name=target.name,
+                        ),
+                    )
                     return
 
             if accepts_text_doc and (app.supports_uris() or app.supports_files()):
@@ -837,20 +946,33 @@ class ActionExecutor:
                         app.launch_uris([gfile.get_uri()], ctx)
                     else:
                         app.launch([gfile], ctx)
-                    on_done(True, f"Abierto en {target.name} (los próximos envíos se pegarán seguido)")
+                    on_done(
+                        True,
+                        tr(
+                            "Abierto en {name} (los próximos envíos se pegarán seguido)",
+                            "Opened in {name} (next snippets will paste sequentially)",
+                            name=target.name,
+                        ),
+                    )
                     return
                 except Exception:
                     pass
 
         # Universal fallback
         if running:
-            on_done(True, f"Texto en portapapeles — pulsa Ctrl+V en {target.name}")
+            on_done(
+                True,
+                tr("Texto en portapapeles — pulsa Ctrl+V en {name}", "Text in clipboard — press Ctrl+V in {name}", name=target.name),
+            )
             return
         try:
             app.launch([], ctx)
-            on_done(True, f"{target.name} abierto — pulsa Ctrl+V para pegar")
+            on_done(
+                True,
+                tr("{name} abierto — pulsa Ctrl+V para pegar", "{name} opened — press Ctrl+V to paste", name=target.name),
+            )
         except Exception as exc:
-            on_done(False, f"No se pudo abrir {target.name}: {exc}")
+            on_done(False, tr("No se pudo abrir {name}: {err}", "Could not open {name}: {err}", name=target.name, err=exc))
 
     def _send_custom(self, target: SendTarget, text: str, *, event_time: int = 0) -> tuple[bool, str]:
         encoded = urllib.parse.quote(text, safe="")
@@ -860,16 +982,20 @@ class ActionExecutor:
         if mode == "uri":
             uri = interpolate_template(target.command, text=text, encoded=encoded)
             ok = self.open_uri(uri, event_time=event_time)
-            return ok, f"Enviado a {target.name}" if ok else f"No se pudo abrir {target.name}"
+            return ok, (
+                tr("Enviado a {name}", "Sent to {name}", name=target.name)
+                if ok
+                else tr("No se pudo abrir {name}", "Could not open {name}", name=target.name)
+            )
 
         if mode == "tempfile":
             try:
                 file_path = str(self._write_shared_text_file(text))
                 argv = interpolate_argv(target.command, text=text, encoded=encoded, file_path=file_path)
                 self._spawn_detached(argv, env=env)
-                return True, f"Enviado a {target.name}"
+                return True, tr("Enviado a {name}", "Sent to {name}", name=target.name)
             except Exception as exc:
-                return False, f"Error enviando a {target.name}: {exc}"
+                return False, tr("Error enviando a {name}: {err}", "Error sending to {name}: {err}", name=target.name, err=exc)
 
         if mode == "stdin":
             try:
@@ -886,13 +1012,13 @@ class ActionExecutor:
                         pass
 
                 threading.Thread(target=_feed_stdin, daemon=True).start()
-                return True, f"Enviado a {target.name}"
+                return True, tr("Enviado a {name}", "Sent to {name}", name=target.name)
             except Exception as exc:
-                return False, f"Error enviando a {target.name}: {exc}"
+                return False, tr("Error enviando a {name}: {err}", "Error sending to {name}: {err}", name=target.name, err=exc)
 
         try:
             argv = interpolate_argv(target.command, text=text, encoded=encoded)
             self._spawn_detached(argv, env=env)
-            return True, f"Enviado a {target.name}"
+            return True, tr("Enviado a {name}", "Sent to {name}", name=target.name)
         except Exception as exc:
-            return False, f"Error enviando a {target.name}: {exc}"
+            return False, tr("Error enviando a {name}: {err}", "Error sending to {name}: {err}", name=target.name, err=exc)

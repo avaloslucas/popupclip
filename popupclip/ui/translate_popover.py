@@ -14,6 +14,7 @@ gi.require_version("Pango", "1.0")
 from gi.repository import Gdk, GLib, Gtk, Pango
 
 from ..config import ConfigManager
+from ..i18n import tr
 from ..translator import TranslationResult
 from .styles import clamp_to_monitor, make_transparent_window
 
@@ -48,7 +49,7 @@ class TranslatePopover:
         self._copying = False
 
         self._win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
-        self._win.set_title("PopupClip Traducción")
+        self._win.set_title(tr("PopupClip Traducción", "PopupClip Translation"))
         self._win.set_decorated(False)
         self._win.set_skip_taskbar_hint(True)
         self._win.set_skip_pager_hint(True)
@@ -64,10 +65,10 @@ class TranslatePopover:
 
         # Header
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        title = Gtk.Label(label="Traducción")
-        title.set_xalign(0)
-        title.get_style_context().add_class("popupclip-title")
-        header.pack_start(title, True, True, 0)
+        self._title_lbl = Gtk.Label(label=tr("Traducción", "Translation"))
+        self._title_lbl.set_xalign(0)
+        self._title_lbl.get_style_context().add_class("popupclip-title")
+        header.pack_start(self._title_lbl, True, True, 0)
 
         self._spinner = Gtk.Spinner()
         header.pack_start(self._spinner, False, False, 0)
@@ -78,7 +79,9 @@ class TranslatePopover:
 
         self._pin_btn = Gtk.ToggleButton()
         self._pin_btn.set_image(Gtk.Image.new_from_icon_name("view-pin-symbolic", Gtk.IconSize.MENU))
-        self._pin_btn.set_tooltip_text("Fijar ventana (no cerrar al cambiar de app)")
+        self._pin_btn.set_tooltip_text(
+            tr("Fijar ventana (no cerrar al cambiar de app)", "Pin window (keep open when switching apps)")
+        )
         self._pin_btn.get_style_context().add_class("popupclip-small-btn")
         header.pack_start(self._pin_btn, False, False, 0)
 
@@ -95,7 +98,7 @@ class TranslatePopover:
         scroll.set_propagate_natural_height(True)
         scroll.set_max_content_height(240)
 
-        self._body_label = Gtk.Label(label="Traduciendo…")
+        self._body_label = Gtk.Label(label=tr("Traduciendo…", "Translating…"))
         self._body_label.set_line_wrap(True)
         self._body_label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
         self._body_label.set_max_width_chars(48)
@@ -109,31 +112,31 @@ class TranslatePopover:
         # Footer buttons
         footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
 
-        self._copy_btn = Gtk.Button(label="Copiar traducción")
+        self._copy_btn = Gtk.Button(label=tr("Copiar traducción", "Copy translation"))
         self._copy_btn.get_style_context().add_class("popupclip-small-btn")
         self._copy_btn.get_style_context().add_class("popupclip-primary-btn")
         self._copy_btn.connect("clicked", self._handle_copy)
         footer.pack_start(self._copy_btn, False, False, 0)
 
-        self._swap_btn = Gtk.Button(label="Invertir")
+        self._swap_btn = Gtk.Button(label=tr("Invertir", "Swap"))
         self._swap_btn.get_style_context().add_class("popupclip-small-btn")
         self._swap_btn.connect("clicked", self._handle_swap)
         footer.pack_start(self._swap_btn, False, False, 0)
 
-        self._retry_btn = Gtk.Button(label="Reintentar")
+        self._retry_btn = Gtk.Button(label=tr("Reintentar", "Retry"))
         self._retry_btn.get_style_context().add_class("popupclip-small-btn")
         self._retry_btn.connect("clicked", self._handle_retry)
         footer.pack_start(self._retry_btn, False, False, 0)
 
-        self._prefs_btn = Gtk.Button(label="Preferencias")
+        self._prefs_btn = Gtk.Button(label=tr("Ajustes", "Settings"))
         self._prefs_btn.get_style_context().add_class("popupclip-small-btn")
         self._prefs_btn.connect("clicked", self._handle_open_prefs)
         footer.pack_start(self._prefs_btn, False, False, 0)
 
-        web_btn = Gtk.Button(label="Abrir web")
-        web_btn.get_style_context().add_class("popupclip-small-btn")
-        web_btn.connect("clicked", self._handle_open_web)
-        footer.pack_start(web_btn, False, False, 0)
+        self._web_btn = Gtk.Button(label=tr("Abrir web", "Open web"))
+        self._web_btn.get_style_context().add_class("popupclip-small-btn")
+        self._web_btn.connect("clicked", self._handle_open_web)
+        footer.pack_start(self._web_btn, False, False, 0)
 
         self._container.pack_start(footer, False, False, 0)
         self._win.add(self._container)
@@ -175,6 +178,19 @@ class TranslatePopover:
         self._set_loading_widgets()
         self._present(event_time=event_time)
 
+    def refresh_language(self) -> None:
+        self._win.set_title(tr("PopupClip Traducción", "PopupClip Translation"))
+        self._title_lbl.set_text(tr("Traducción", "Translation"))
+        self._pin_btn.set_tooltip_text(
+            tr("Fijar ventana (no cerrar al cambiar de app)", "Pin window (keep open when switching apps)")
+        )
+        self._copy_btn.set_label(tr("Copiar traducción", "Copy translation"))
+        if self._last_result is None:
+            self._swap_btn.set_label(tr("Invertir", "Swap"))
+        self._retry_btn.set_label(tr("Reintentar", "Retry"))
+        self._prefs_btn.set_label(tr("Ajustes", "Settings"))
+        self._web_btn.set_label(tr("Abrir web", "Open web"))
+
     def _set_loading_widgets(self) -> None:
         self._spinner.show()
         self._spinner.start()
@@ -182,7 +198,7 @@ class TranslatePopover:
         ctx = self._body_label.get_style_context()
         ctx.remove_class("popupclip-error-text")
         ctx.add_class("popupclip-body-text")
-        self._body_label.set_text("Traduciendo…")
+        self._body_label.set_text(tr("Traduciendo…", "Translating…"))
         self._copy_btn.set_sensitive(False)
         self._swap_btn.set_sensitive(False)
         self._retry_btn.set_visible(False)
@@ -230,7 +246,7 @@ class TranslatePopover:
         self._copy_btn.set_sensitive(False)
         self._swap_btn.set_sensitive(False)
         self._retry_btn.set_visible(True)
-        self._prefs_btn.set_visible("api" in message.lower() or "clave" in message.lower())
+        self._prefs_btn.set_visible(any(k in message.lower() for k in ("api", "clave", "key")))
         pos_x, pos_y = self._compute_position_and_resize()
         self._win.move(pos_x, pos_y)
 

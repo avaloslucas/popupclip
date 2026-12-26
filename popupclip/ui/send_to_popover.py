@@ -15,16 +15,40 @@ from gi.repository import Gdk, GLib, Gtk, Pango
 
 from ..actions import SendTarget, match_send_targets
 from ..config import ConfigManager
+from ..i18n import tr
 from ..text_analyzer import truncate_preview
 from .styles import clamp_to_monitor, make_transparent_window
 
 MAX_RESULTS = 8
 
-MODE_PILLS = [
-    ("append", "Pegar / Acumular", "Pega secuencialmente en el documento abierto o acumula en Recortes sin abrir ventanas duplicadas"),
-    ("focus_copy", "Copiar y enfocar", "Copia el texto y enfoca la app sin crear archivos ni ventanas nuevas"),
-    ("new_file", "Nuevo archivo", "Crea un archivo .txt independiente y lo abre en la app"),
-]
+
+def _mode_pills() -> list[tuple[str, str, str]]:
+    return [
+        (
+            "append",
+            tr("Pegar / Acumular", "Paste / Collect"),
+            tr(
+                "Pega secuencialmente en el documento abierto o acumula en Recortes sin abrir ventanas duplicadas",
+                "Pastes sequentially into the open document or collects in Clippings without opening duplicate windows",
+            ),
+        ),
+        (
+            "focus_copy",
+            tr("Copiar y enfocar", "Copy & focus"),
+            tr(
+                "Copia el texto y enfoca la app sin crear archivos ni ventanas nuevas",
+                "Copies text and focuses the app without creating new files or windows",
+            ),
+        ),
+        (
+            "new_file",
+            tr("Nuevo archivo", "New file"),
+            tr(
+                "Crea un archivo .txt independiente y lo abre en la app",
+                "Creates an independent .txt file and opens it in the app",
+            ),
+        ),
+    ]
 
 
 class SendToPopover:
@@ -59,7 +83,7 @@ class SendToPopover:
         self._updating_modes = False
 
         self._win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
-        self._win.set_title("PopupClip — Enviar a otra app")
+        self._win.set_title(tr("PopupClip — Enviar a otra app", "PopupClip — Send to another app"))
         self._win.set_decorated(False)
         self._win.set_skip_taskbar_hint(True)
         self._win.set_skip_pager_hint(True)
@@ -75,12 +99,12 @@ class SendToPopover:
 
         # Header
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        title = Gtk.Label(label="Enviar a otra app")
-        title.set_xalign(0)
-        title.get_style_context().add_class("popupclip-title")
-        header.pack_start(title, True, True, 0)
+        self._title_lbl = Gtk.Label(label=tr("Enviar a otra app", "Send to another app"))
+        self._title_lbl.set_xalign(0)
+        self._title_lbl.get_style_context().add_class("popupclip-title")
+        header.pack_start(self._title_lbl, True, True, 0)
 
-        self._open_notes_btn = Gtk.Button(label="Abrir Recortes")
+        self._open_notes_btn = Gtk.Button(label=tr("Abrir Recortes", "Open Clippings"))
         self._open_notes_btn.get_style_context().add_class("popupclip-small-btn")
         self._open_notes_btn.connect("clicked", self._handle_open_scratchpad)
         header.pack_start(self._open_notes_btn, False, False, 0)
@@ -102,7 +126,7 @@ class SendToPopover:
         # 3-way sequential mode pills
         mode_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
         self._mode_buttons: dict[str, Gtk.ToggleButton] = {}
-        for mode_id, label, tip in MODE_PILLS:
+        for mode_id, label, tip in _mode_pills():
             tb = Gtk.ToggleButton(label=label)
             tb.set_tooltip_text(tip)
             tb.set_can_focus(False)
@@ -114,7 +138,12 @@ class SendToPopover:
 
         # Live search entry
         self._entry = Gtk.SearchEntry()
-        self._entry.set_placeholder_text("Escribe el nombre de una app… (Enter para enviar)")
+        self._entry.set_placeholder_text(
+            tr(
+                "Escribe el nombre de una app… (Enter para enviar)",
+                "Type an app name… (Enter to send)",
+            )
+        )
         self._entry.get_style_context().add_class("popupclip-search")
         self._entry.connect("search-changed", lambda _e: self._refresh_list(self._entry.get_text()))
         self._entry.connect("activate", lambda _e: self._activate_selected())
@@ -179,6 +208,18 @@ class SendToPopover:
         self.hide()
         self._on_open_scratchpad(ts)
 
+    def refresh_language(self) -> None:
+        self._win.set_title(tr("PopupClip — Enviar a otra app", "PopupClip — Send to another app"))
+        self._title_lbl.set_text(tr("Enviar a otra app", "Send to another app"))
+        self._entry.set_placeholder_text(
+            tr("Escribe el nombre de una app… (Enter para enviar)", "Type an app name… (Enter to send)")
+        )
+        for mode_id, label, tip in _mode_pills():
+            btn = self._mode_buttons.get(mode_id)
+            if btn is not None:
+                btn.set_label(label)
+                btn.set_tooltip_text(tip)
+
     def show(self, source_text: str, x: int, y: int, *, event_time: int = 0) -> None:
         self._cancel_timers()
         self._activating = False
@@ -187,11 +228,16 @@ class SendToPopover:
         self._anchor_y = y
         self._all_candidates = self._get_candidates()
 
+        self.refresh_language()
         preview = truncate_preview(source_text, 40)
-        self._preview_label.set_text(f"«{preview}» · {len(source_text.strip())} car.")
+        self._preview_label.set_text(
+            tr("«{p}» · {n} car.", "“{p}” · {n} chars", p=preview, n=len(source_text.strip()))
+        )
 
         notes_count = self._get_scratchpad_count()
-        self._open_notes_btn.set_label(f"Recortes ({notes_count})" if notes_count else "Recortes")
+        self._open_notes_btn.set_label(
+            tr("Recortes ({n})", "Clippings ({n})", n=notes_count) if notes_count else tr("Recortes", "Clippings")
+        )
 
         self._sync_mode_pills()
         self._entry.set_text("")
@@ -226,7 +272,7 @@ class SendToPopover:
             empty_row = Gtk.ListBoxRow()
             empty_row.set_selectable(False)
             empty_row.set_activatable(False)
-            lbl = Gtk.Label(label="No se encontraron aplicaciones coincidentes.")
+            lbl = Gtk.Label(label=tr("No se encontraron aplicaciones coincidentes.", "No matching applications found."))
             lbl.set_xalign(0)
             lbl.get_style_context().add_class("popupclip-app-sub")
             empty_row.add(lbl)
@@ -260,7 +306,7 @@ class SendToPopover:
             top_line.pack_start(name_lbl, True, True, 0)
 
             if item.is_recent:
-                tag = Gtk.Label(label="Reciente")
+                tag = Gtk.Label(label=tr("Reciente", "Recent"))
                 tag.get_style_context().add_class("popupclip-pill-tag")
                 top_line.pack_start(tag, False, False, 0)
 

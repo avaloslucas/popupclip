@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from .config import ConfigManager
+from .i18n import tr
 from .text_analyzer import guess_language, resolve_target_language
 
 REQUEST_TIMEOUT_SEC = 12
@@ -40,7 +41,7 @@ def build_web_translate_url(text: str, target_lang: str = "es", source_lang: str
 def parse_google_response(raw_json: str, target_lang: str) -> TranslationResult:
     data = json.loads(raw_json)
     if not isinstance(data, list) or not data or not isinstance(data[0], list):
-        raise ValueError("Respuesta inesperada de Google Translate.")
+        raise ValueError(tr("Respuesta inesperada de Google Translate.", "Unexpected Google Translate response."))
     translated = "".join(
         seg[0] for seg in data[0] if isinstance(seg, list) and seg and isinstance(seg[0], str)
     ).strip()
@@ -53,7 +54,7 @@ def parse_libretranslate_response(raw_json: str, target_lang: str) -> Translatio
     if "error" in data:
         raise ValueError(str(data["error"]))
     if not isinstance(data.get("translatedText"), str):
-        raise ValueError("Respuesta inesperada de LibreTranslate.")
+        raise ValueError(tr("Respuesta inesperada de LibreTranslate.", "Unexpected LibreTranslate response."))
     detected = data.get("detectedLanguage") or {}
     source_lang = detected.get("language", "auto") if isinstance(detected, dict) else "auto"
     return TranslationResult(data["translatedText"].strip(), source_lang, target_lang)
@@ -63,7 +64,7 @@ def parse_deepl_response(raw_json: str, target_lang: str) -> TranslationResult:
     data = json.loads(raw_json)
     translations = data.get("translations") or []
     if not translations or not isinstance(translations[0].get("text"), str):
-        raise ValueError("Respuesta inesperada de DeepL.")
+        raise ValueError(tr("Respuesta inesperada de DeepL.", "Unexpected DeepL response."))
     first = translations[0]
     source_lang = str(first.get("detected_source_language", "auto")).lower()
     return TranslationResult(first["text"].strip(), source_lang, target_lang.lower())
@@ -104,7 +105,7 @@ class Translator:
                 with self._lock:
                     if req_id != self._request_seq:
                         return
-                msg = str(exc) or "Error al traducir."
+                msg = str(exc) or tr("Error al traducir.", "Translation error.")
                 GLib.idle_add(lambda: (on_error(msg), False)[1])
 
         threading.Thread(target=worker, daemon=True).start()
@@ -117,7 +118,7 @@ class Translator:
     ) -> TranslationResult:
         text = (raw_text or "").strip()
         if not text:
-            raise ValueError("No hay texto para traducir.")
+            raise ValueError(tr("No hay texto para traducir.", "No text to translate."))
 
         provider = str(self._config.get("translate_provider", "google") or "google").strip().lower()
         primary = str(self._config.get("translate_target_lang", "es") or "es").strip().lower()
@@ -153,7 +154,7 @@ class Translator:
                 status = getattr(resp, "status", 200)
                 body = resp.read().decode("utf-8", errors="replace")
                 if status < 200 or status >= 300:
-                    raise RuntimeError(f"Error HTTP {status} del servicio de traducción.")
+                    raise RuntimeError(tr("Error HTTP {code} del servicio de traducción.", "HTTP {code} error from translation service.", code=status))
                 return body
         except urllib.error.HTTPError as err:
             detail = ""
@@ -164,7 +165,14 @@ class Translator:
             except Exception:
                 pass
             suffix = f": {detail[:180]}" if detail else ""
-            raise RuntimeError(f"Error HTTP {err.code} del servicio de traducción{suffix}") from err
+            raise RuntimeError(
+                tr(
+                    "Error HTTP {code} del servicio de traducción{suffix}",
+                    "HTTP {code} error from translation service{suffix}",
+                    code=err.code,
+                    suffix=suffix,
+                )
+            ) from err
 
     def _translate_google(self, text: str, target_lang: str, source_lang: str) -> TranslationResult:
         # POST avoids HTTP 414 Request-URI Too Large on long selections!
@@ -212,7 +220,7 @@ class Translator:
     def _translate_deepl(self, text: str, target_lang: str) -> TranslationResult:
         api_key = str(self._config.get("translate_api_key", "") or "").strip()
         if not api_key:
-            raise ValueError("Configura tu clave API de DeepL en Preferencias.")
+            raise ValueError(tr("Configura tu clave API de DeepL en Ajustes.", "Configure your DeepL API key in Settings."))
         endpoint = (
             "https://api-free.deepl.com/v2/translate"
             if api_key.endswith(":fx")
@@ -236,7 +244,7 @@ class Translator:
         tokens = shlex.split(template)
         argv = [tok.replace("{target}", target_lang) for tok in tokens]
         if not argv:
-            raise ValueError("Comando CLI de traducción vacío.")
+            raise ValueError(tr("Comando CLI de traducción vacío.", "Empty CLI translation command."))
         proc = subprocess.run(
             argv,
             input=text,
@@ -246,5 +254,5 @@ class Translator:
             check=False,
         )
         if proc.returncode != 0:
-            raise RuntimeError((proc.stderr or "Error ejecutando traductor CLI.").strip())
+            raise RuntimeError((proc.stderr or tr("Error ejecutando traductor CLI.", "Error running CLI translator.")).strip())
         return TranslationResult(proc.stdout.strip(), "auto", target_lang)

@@ -12,6 +12,7 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import AyatanaAppIndicator3, GLib, Gtk
 
 from ..config import ConfigManager, is_app_excluded
+from ..i18n import get_language, tr
 from ..selection_monitor import enable_accessibility, is_accessibility_enabled
 from ..text_analyzer import truncate_preview
 from ..updater import UpdateInfo
@@ -98,6 +99,8 @@ class TrayIndicator:
     def _menu_signature(self):
         upd = self._get_available_update()
         return (
+            get_language(),
+            str(self._config.get("ui_language", "auto") or "auto"),
             bool(self._config.get("enabled", True)),
             bool(self._config.get("trigger_on_primary", True)),
             bool(self._config.get("trigger_on_clipboard", False)),
@@ -126,45 +129,55 @@ class TrayIndicator:
 
         self._indicator.set_icon_full(
             "edit-paste-symbolic" if enabled else "action-unavailable-symbolic",
-            "PopupClip activo" if enabled else "PopupClip en pausa",
+            tr("PopupClip activo", "PopupClip active") if enabled else tr("PopupClip en pausa", "PopupClip paused"),
         )
 
         # Master enable toggle
-        active_item = Gtk.CheckMenuItem(label="PopupClip activo")
+        active_item = Gtk.CheckMenuItem(label=tr("PopupClip activo", "PopupClip active"))
         active_item.set_active(enabled)
         active_item.connect("toggled", lambda w: self._config.set("enabled", w.get_active()))
         self._menu.append(active_item)
 
         if enabled and not trig_primary and not trig_clip:
-            manual_note = Gtk.MenuItem(label="ℹ Modo solo manual (usa Mostrar barra o --summon)")
+            manual_note = Gtk.MenuItem(
+                label=tr(
+                    "ℹ Modo solo manual (usa Mostrar barra o --summon)",
+                    "ℹ Manual-only mode (use Show bar or --summon)",
+                )
+            )
             manual_note.set_sensitive(False)
             self._menu.append(manual_note)
 
         # Quick manual summon
-        summon_item = Gtk.MenuItem(label="Mostrar barra con portapapeles actual")
+        summon_item = Gtk.MenuItem(label=tr("Mostrar barra con portapapeles actual", "Show bar with current clipboard"))
         summon_item.connect("activate", lambda _w: self._on_summon())
         self._menu.append(summon_item)
 
         # Accessibility helper / browser restart reminder
         if not is_accessibility_enabled():
             self._menu.append(Gtk.SeparatorMenuItem())
-            a11y_item = Gtk.MenuItem(label="⚠ Activar detección en navegadores")
+            a11y_item = Gtk.MenuItem(label=tr("⚠ Activar detección en navegadores", "⚠ Enable browser selection detection"))
             a11y_item.connect("activate", self._handle_enable_a11y)
             self._menu.append(a11y_item)
         elif self._a11y_just_enabled:
-            note = Gtk.MenuItem(label="ℹ Reinicia Chrome/Firefox una vez para detectar selecciones")
+            note = Gtk.MenuItem(
+                label=tr(
+                    "ℹ Reinicia Chrome/Firefox una vez para detectar selecciones",
+                    "ℹ Restart Chrome/Firefox once to detect text selections",
+                )
+            )
             note.set_sensitive(False)
             self._menu.append(note)
 
         self._menu.append(Gtk.SeparatorMenuItem())
 
         # Trigger toggles
-        primary_item = Gtk.CheckMenuItem(label="Mostrar al seleccionar texto")
+        primary_item = Gtk.CheckMenuItem(label=tr("Mostrar al seleccionar texto", "Show when selecting text"))
         primary_item.set_active(trig_primary)
         primary_item.connect("toggled", lambda w: self._config.set("trigger_on_primary", w.get_active()))
         self._menu.append(primary_item)
 
-        clip_item = Gtk.CheckMenuItem(label="Mostrar al copiar (Ctrl+C)")
+        clip_item = Gtk.CheckMenuItem(label=tr("Mostrar al copiar (Ctrl+C)", "Show when copying (Ctrl+C)"))
         clip_item.set_active(trig_clip)
         clip_item.connect("toggled", lambda w: self._config.set("trigger_on_clipboard", w.get_active()))
         self._menu.append(clip_item)
@@ -174,24 +187,32 @@ class TrayIndicator:
         if last_app and last_app.lower() not in ("popupclip", "main.py"):
             excluded = list(self._config.get("excluded_apps", []) or [])
             is_ex = is_app_excluded(last_app, excluded)
-            label = f"Reactivar en «{last_app}»" if is_ex else f"Pausar en «{last_app}» (última app)"
+            label = (
+                tr("Reactivar en «{app}»", "Re-enable in «{app}»", app=last_app)
+                if is_ex
+                else tr("Pausar en «{app}» (última app)", "Pause in «{app}» (last app)", app=last_app)
+            )
             ex_item = Gtk.MenuItem(label=label)
             ex_item.connect("activate", lambda _w, app=last_app: self._toggle_app_exclusion(app))
             self._menu.append(ex_item)
 
         self._menu.append(Gtk.SeparatorMenuItem())
 
-        # Scratchpad ("Recortes") quick submenu
+        # Scratchpad ("Recortes" / "Clippings") quick submenu
         notes_count = self._get_scratchpad_count()
         notes_parent = Gtk.MenuItem(
-            label=f"Nota de Recortes ({notes_count})" if notes_count else "Nota de Recortes"
+            label=(
+                tr("Nota de Recortes ({n})", "Clippings Note ({n})", n=notes_count)
+                if notes_count
+                else tr("Nota de Recortes", "Clippings Note")
+            )
         )
         notes_menu = Gtk.Menu()
-        open_notes = Gtk.MenuItem(label="Abrir archivo de Recortes")
+        open_notes = Gtk.MenuItem(label=tr("Abrir Nota de Recortes", "Open Clippings Note"))
         open_notes.connect("activate", lambda _w: self._on_open_scratchpad())
         notes_menu.append(open_notes)
 
-        clear_notes = Gtk.MenuItem(label="Limpiar Recortes (nueva sesión)")
+        clear_notes = Gtk.MenuItem(label=tr("Limpiar Recortes (nueva sesión)", "Clear Clippings (new session)"))
         clear_notes.set_sensitive(notes_count > 0)
         clear_notes.connect("activate", lambda _w: (self._on_clear_scratchpad(), self.schedule_rebuild()))
         notes_menu.append(clear_notes)
@@ -199,11 +220,11 @@ class TrayIndicator:
         self._menu.append(notes_parent)
 
         # Recent history submenu
-        history_parent = Gtk.MenuItem(label="Recientes")
+        history_parent = Gtk.MenuItem(label=tr("Recientes", "Recent"))
         history_menu = Gtk.Menu()
         history = self._get_history()
         if not history:
-            empty = Gtk.MenuItem(label="Sin textos recientes")
+            empty = Gtk.MenuItem(label=tr("Sin textos recientes", "No recent snippets"))
             empty.set_sensitive(False)
             history_menu.append(empty)
         else:
@@ -212,7 +233,7 @@ class TrayIndicator:
                 mi.connect("activate", lambda _w, txt=entry: self._on_select_history(txt))
                 history_menu.append(mi)
             history_menu.append(Gtk.SeparatorMenuItem())
-            clr = Gtk.MenuItem(label="Limpiar recientes")
+            clr = Gtk.MenuItem(label=tr("Limpiar recientes", "Clear recent"))
             clr.connect("activate", lambda _w: (self._on_clear_history(), self.schedule_rebuild()))
             history_menu.append(clr)
         history_parent.set_submenu(history_menu)
@@ -222,32 +243,61 @@ class TrayIndicator:
 
         avail_upd = self._get_available_update()
         if avail_upd and avail_upd.update_available:
-            upd_now = Gtk.MenuItem(label=f"⬆ Actualización disponible (v{avail_upd.latest_version})…")
+            upd_now = Gtk.MenuItem(
+                label=tr(
+                    "⬆ Actualización disponible (v{v})…",
+                    "⬆ Update available (v{v})…",
+                    v=avail_upd.latest_version,
+                )
+            )
             upd_now.connect("activate", lambda _w: self._on_open_update_dialog())
             self._menu.append(upd_now)
 
-        check_upd_item = Gtk.MenuItem(label="Buscar actualizaciones…")
+        check_upd_item = Gtk.MenuItem(label=tr("Buscar actualizaciones…", "Check for updates…"))
         check_upd_item.connect("activate", lambda _w: self._on_check_updates())
         self._menu.append(check_upd_item)
 
         installed = bool(self._get_is_installed())
         install_item = Gtk.MenuItem(
-            label="Desinstalar del sistema…" if installed else "Instalar en el sistema…"
+            label=(
+                tr("Desinstalar del sistema…", "Uninstall from system…")
+                if installed
+                else tr("Instalar en el sistema…", "Install to system…")
+            )
         )
         install_item.connect("activate", lambda _w: self._on_toggle_install())
         self._menu.append(install_item)
 
         self._menu.append(Gtk.SeparatorMenuItem())
 
-        prefs_item = Gtk.MenuItem(label="Ajustes…")
+        # Quick language switcher submenu (Español / English / Auto)
+        lang_parent = Gtk.MenuItem(label=tr("Idioma (ES / EN)", "Language (ES / EN)"))
+        lang_menu = Gtk.Menu()
+        cur_lang_setting = str(self._config.get("ui_language", "auto") or "auto")
+        for code, lbl in (
+            ("auto", tr("Automático (sistema)", "Automatic (system)")),
+            ("es", "Español"),
+            ("en", "English"),
+        ):
+            li = Gtk.CheckMenuItem(label=lbl)
+            li.set_active(cur_lang_setting == code)
+            li.connect(
+                "activate",
+                lambda _w, c=code: self._config.set("ui_language", c) if self._config.get("ui_language", "auto") != c else None,
+            )
+            lang_menu.append(li)
+        lang_parent.set_submenu(lang_menu)
+        self._menu.append(lang_parent)
+
+        prefs_item = Gtk.MenuItem(label=tr("Ajustes…", "Settings…"))
         prefs_item.connect("activate", lambda _w: self._on_open_prefs())
         self._menu.append(prefs_item)
 
-        about_item = Gtk.MenuItem(label="Acerca de PopupClip…")
+        about_item = Gtk.MenuItem(label=tr("Acerca de PopupClip…", "About PopupClip…"))
         about_item.connect("activate", lambda _w: self._on_open_about())
         self._menu.append(about_item)
 
-        quit_item = Gtk.MenuItem(label="Salir")
+        quit_item = Gtk.MenuItem(label=tr("Salir", "Quit"))
         quit_item.connect("activate", lambda _w: self._on_quit())
         self._menu.append(quit_item)
 

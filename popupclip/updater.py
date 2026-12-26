@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import __app_name__, __github_owner__, __github_repo__, __repo_url__, __version__
+from .i18n import tr
 from .appimage_setup import (
     APPIMAGE_NAME,
     appimage_setup_desktop_path,
@@ -190,7 +191,7 @@ def parse_expected_sha256(content: str, target_filename: str) -> str | None:
 class _TrustedRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if not is_trusted_github_url(newurl):
-            raise RuntimeError(f"Redirección a URL no confiable bloqueada: {newurl}")
+            raise RuntimeError(tr("Redirección a URL no confiable bloqueada: {url}", "Blocked redirect to untrusted URL: {url}", url=newurl))
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -223,21 +224,23 @@ def check_for_updates(
                 latest_version=current_version,
                 update_available=False,
                 repo_published=False,
-                status_message=(
-                    f"El repositorio aún no tiene publicaciones en GitHub "
-                    f"({__github_owner__}/{__github_repo__})."
+                status_message=tr(
+                    "El repositorio aún no tiene publicaciones en GitHub ({owner}/{repo}).",
+                    "The repository does not have GitHub releases yet ({owner}/{repo}).",
+                    owner=__github_owner__,
+                    repo=__github_repo__,
                 ),
                 release_name=f"{__app_name__} v{current_version}",
                 release_notes="",
                 release_url=__repo_url__,
                 can_auto_update=False,
             )
-        raise RuntimeError(f"GitHub API devolvió HTTP {err.code}.") from err
+        raise RuntimeError(tr("GitHub API devolvió HTTP {code}.", "GitHub API returned HTTP {code}.", code=err.code)) from err
     except Exception as exc:
-        raise RuntimeError(f"No se pudo consultar GitHub Releases: {exc}") from exc
+        raise RuntimeError(tr("No se pudo consultar GitHub Releases: {err}", "Could not check GitHub Releases: {err}", err=exc)) from exc
 
     if not isinstance(release, dict) or not release.get("tag_name"):
-        raise RuntimeError("Respuesta inválida de GitHub Releases.")
+        raise RuntimeError(tr("Respuesta inválida de GitHub Releases.", "Invalid response from GitHub Releases."))
 
     tag_name = str(release.get("tag_name", ""))
     latest_version = normalize_version_display(tag_name)
@@ -256,9 +259,18 @@ def check_for_updates(
     )
 
     if update_available:
-        status_message = f"Nueva versión disponible: v{latest_version} (actual: v{current_version})."
+        status_message = tr(
+            "Nueva versión disponible: v{lat} (actual: v{cur}).",
+            "New version available: v{lat} (current: v{cur}).",
+            lat=latest_version,
+            cur=current_version,
+        )
     else:
-        status_message = f"Ya tienes la última versión instalada (v{current_version})."
+        status_message = tr(
+            "Ya tienes la última versión instalada (v{cur}).",
+            "You already have the latest version installed (v{cur}).",
+            cur=current_version,
+        )
 
     return UpdateInfo(
         current_version=current_version,
@@ -294,7 +306,7 @@ def download_and_install_update(
     global _UPDATE_IN_PROGRESS
     with _UPDATE_LOCK:
         if _UPDATE_IN_PROGRESS:
-            raise RuntimeError("Ya hay una actualización en curso.")
+            raise RuntimeError(tr("Ya hay una actualización en curso.", "An update is already in progress."))
         _UPDATE_IN_PROGRESS = True
 
     def emit(stage: str, downloaded: int, total: int, message: str) -> None:
@@ -306,18 +318,37 @@ def download_and_install_update(
     temp_dir: Path | None = None
     try:
         if not info.update_available:
-            raise RuntimeError(f"Ya tenés la última versión instalada (v{info.current_version}).")
+            raise RuntimeError(
+                tr(
+                    "Ya tenés la última versión instalada (v{cur}).",
+                    "You already have the latest version installed (v{cur}).",
+                    cur=info.current_version,
+                )
+            )
         if not info.download_url:
-            raise RuntimeError("La publicación en GitHub no incluye un archivo .AppImage compatible.")
+            raise RuntimeError(
+                tr(
+                    "La publicación en GitHub no incluye un archivo .AppImage compatible.",
+                    "The GitHub release does not include a compatible .AppImage file.",
+                )
+            )
         if not is_trusted_github_url(info.download_url):
-            raise RuntimeError(f"URL de descarga no permitida por seguridad: {info.download_url}")
+            raise RuntimeError(
+                tr(
+                    "URL de descarga no permitida por seguridad: {url}",
+                    "Download URL blocked for security reasons: {url}",
+                    url=info.download_url,
+                )
+            )
 
         integration = get_integration_status()
         use_appimage_setup = integration.installed and resolve_appimage_setup_bin() is not None
         if not use_appimage_setup and not is_running_as_appimage():
             raise RuntimeError(
-                "No se puede actualizar automáticamente en modo código fuente; "
-                "ejecutá PopupClip desde su .AppImage o descargalo desde GitHub."
+                tr(
+                    "No se puede actualizar automáticamente en modo código fuente; ejecutá PopupClip desde su .AppImage o descargalo desde GitHub.",
+                    "Cannot auto-update from source mode; run PopupClip from its .AppImage or download it from GitHub.",
+                )
             )
 
         asset_name = info.asset_name or f"PopupClip-{info.latest_version}-x86_64.AppImage"
@@ -327,7 +358,7 @@ def download_and_install_update(
         temp_dir.mkdir(parents=True, exist_ok=True)
         downloaded_path = temp_dir / asset_name
 
-        emit("downloading", 0, expected_size, f"Descargando PopupClip v{info.latest_version}…")
+        emit("downloading", 0, expected_size, tr("Descargando PopupClip v{v}…", "Downloading PopupClip v{v}…", v=info.latest_version))
 
         opener = _trusted_opener()
         req = urllib.request.Request(
@@ -359,23 +390,39 @@ def download_and_install_update(
                             "downloading",
                             downloaded_bytes,
                             content_len,
-                            f"Descargando PopupClip v{info.latest_version}…",
+                            tr("Descargando PopupClip v{v}…", "Downloading PopupClip v{v}…", v=info.latest_version),
                         )
                 out.flush()
                 os.fsync(out.fileno())
 
         total_bytes = max(expected_size, downloaded_bytes)
-        emit("verifying", downloaded_bytes, total_bytes, "Verificando integridad del paquete…")
+        emit("verifying", downloaded_bytes, total_bytes, tr("Verificando integridad del paquete…", "Verifying package integrity…"))
 
         if bytes(magic) != b"\x7fELF" or downloaded_bytes < MIN_APPIMAGE_BYTES:
-            raise RuntimeError("El archivo descargado no es un AppImage/ELF válido o quedó incompleto.")
+            raise RuntimeError(
+                tr(
+                    "El archivo descargado no es un AppImage/ELF válido o quedó incompleto.",
+                    "Downloaded file is not a valid AppImage/ELF binary or is incomplete.",
+                )
+            )
         if expected_size > 0 and downloaded_bytes != expected_size:
-            raise RuntimeError("El tamaño del archivo descargado no coincide con GitHub Releases.")
+            raise RuntimeError(
+                tr(
+                    "El tamaño del archivo descargado no coincide con GitHub Releases.",
+                    "Downloaded file size does not match GitHub Releases.",
+                )
+            )
 
         actual_sha256 = hasher.hexdigest()
         if info.checksum_url:
             if not is_trusted_github_url(info.checksum_url):
-                raise RuntimeError(f"URL de checksum no permitida por seguridad: {info.checksum_url}")
+                raise RuntimeError(
+                    tr(
+                        "URL de checksum no permitida por seguridad: {url}",
+                        "Checksum URL blocked for security reasons: {url}",
+                        url=info.checksum_url,
+                    )
+                )
             cs_req = urllib.request.Request(
                 info.checksum_url,
                 headers={"User-Agent": f"{__app_name__}/{info.current_version}"},
@@ -384,14 +431,21 @@ def download_and_install_update(
                 cs_body = cs_resp.read().decode("utf-8", errors="replace")
             expected_sha = parse_expected_sha256(cs_body, asset_name)
             if not expected_sha:
-                raise RuntimeError(f"No se encontró el hash SHA-256 para '{asset_name}'.")
+                raise RuntimeError(
+                    tr("No se encontró el hash SHA-256 para '{name}'.", "SHA-256 hash not found for '{name}'.", name=asset_name)
+                )
             if expected_sha != actual_sha256:
                 raise RuntimeError(
-                    f"La verificación SHA-256 falló (esperado {expected_sha}, obtenido {actual_sha256})."
+                    tr(
+                        "La verificación SHA-256 falló (esperado {exp}, obtenido {got}).",
+                        "SHA-256 verification failed (expected {exp}, got {got}).",
+                        exp=expected_sha,
+                        got=actual_sha256,
+                    )
                 )
 
         os.chmod(downloaded_path, 0o755)
-        emit("installing", downloaded_bytes, total_bytes, f"Instalando PopupClip v{info.latest_version}…")
+        emit("installing", downloaded_bytes, total_bytes, tr("Instalando PopupClip v{v}…", "Installing PopupClip v{v}…", v=info.latest_version))
 
         if use_appimage_setup:
             setup_bin = resolve_appimage_setup_bin()
@@ -437,7 +491,7 @@ def download_and_install_update(
                 raise RuntimeError(f"No se pudo reemplazar {current_appimage}: {exc}") from exc
             launch_target = current_appimage
 
-        emit("restarting", downloaded_bytes, total_bytes, f"Reiniciando PopupClip v{info.latest_version}…")
+        emit("restarting", downloaded_bytes, total_bytes, tr("Reiniciando PopupClip v{v}…", "Restarting PopupClip v{v}…", v=info.latest_version))
         return launch_target
     finally:
         if temp_dir is not None and temp_dir.exists():

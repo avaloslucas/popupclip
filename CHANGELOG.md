@@ -2,6 +2,11 @@
 
 Todos los cambios relevantes de **PopupClip** (autor: Avalos Lucas Seraín `<avaloslucas@gmail.com>`) se versionan siguiendo Semantic Versioning (`MAJOR.MINOR.PATCH`).
 
+## [1.1.0] — 2026-12-26
+### Añadido
+- **Interfaz bilingüe Español / Inglés en vivo** (`popupclip/i18n.py` + clave `ui_language`: `auto`, `es`, `en`): cambia al instante sin reiniciar desde **Ajustes → General → Idioma de la aplicación** o desde el menú del systray (**Idioma (ES / EN)**).
+- Traducción completa de toda la experiencia: barra flotante, panel de Traducción, selector *Enviar a otra app*, *Nota de Recortes*, *Ajustes*, *Acerca de*, diálogo de actualizaciones, notificaciones, mensajes de estado y buscador Wikipedia (`es.wikipedia.org` / `en.wikipedia.org`).
+
 ## [1.0.5] — 2026-12-26
 ### Corregido
 - **Permanece visible mientras el texto esté seleccionado**: `auto_hide_ms` ahora es `0` por defecto (con migración automática de configuraciones previas `8000` → `0`); se eliminaron cierres prematuros por escaneos BFS truncados (`scan_complete`), eventos `focused`/`caret`/`activate` de otros nodos o apps mientras la selección sigue activa, scroll fuera del viewport (`SHOWING`) y re-renderizado DOM (re-vinculación automática dentro del frame activo).

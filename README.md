@@ -1,14 +1,13 @@
-# PopupClip (v1.0.5)
+# PopupClip (v1.1.0)
 
 Mini barra flotante nativa para **Linux / GNOME (Wayland + XWayland)** integrada al *system tray* (`AyatanaAppIndicator3`) y al portapapeles de GNOME, sin necesidad de `gnome-extensions`. Al seleccionar texto en cualquier ventana, aparece junto al cursor una barra flotante sin robar foco con acciones instantáneas.
 
-📦 **Descargar `.AppImage` para Linux:** [Último Release (v1.0.5)](https://github.com/avaloslucas/popupclip/releases/latest)
+📦 **Descargar `.AppImage` para Linux:** [Último Release (v1.1.0)](https://github.com/avaloslucas/popupclip/releases/latest)
 
-## Novedades de la última versión (v1.0.5)
+## Novedades de la última versión (v1.1.0)
 
-- **Visible mientras el texto siga seleccionado:** `auto_hide_ms` ahora es `0` por defecto (migración automática `8000` → `0`); eliminados cierres prematuros por recorridos BFS truncados, eventos de foco/caret ajenos, scroll fuera del viewport o re-renderizados DOM.
-- **Desaparece al instante al actuar, desseleccionar o hacer clic afuera:** ocultado inmediato antes de lanzar cualquier acción, despertar de pestañas `DOCUMENT_WEB` anidadas en Chrome/Electron, poda optimizada en BFS, protección contra clics sobre la barra con escalado fraccional y cierre limpio de popovers sin foco.
-- **Preferencias simplificadas al estilo GNOME:** rediseñadas de 5 pestañas a 3 pestañas limpias (`General`, `Acciones`, `Sistema`) con `HeaderBar`, tarjetas agrupadas, lenguaje claro y secciones de *Opciones avanzadas* plegadas por defecto. Ver historial completo en [CHANGELOG.md](CHANGELOG.md).
+- **Interfaz bilingüe Español / Inglés en vivo (`popupclip/i18n.py`):** selector de idioma (`auto`, `es`, `en`) con cambio instantáneo sin reiniciar desde **Ajustes → General → Idioma de la aplicación** o el menú del **systray** (**Idioma (ES / EN)**).
+- **Traducción integral de toda la app:** barra flotante, panel de Traducción, *Enviar a otra app*, *Nota de Recortes*, *Ajustes*, *Acerca de*, actualizador, notificaciones, mensajes de estado y motor Wikipedia (`es.wikipedia.org` / `en.wikipedia.org`). Ver historial completo en [CHANGELOG.md](CHANGELOG.md).
 
 ## Características principales
 
@@ -18,11 +17,11 @@ Mini barra flotante nativa para **Linux / GNOME (Wayland + XWayland)** integrada
 
 ## Instalación rápida (Linux `.AppImage`)
 
-1. Descargá `PopupClip-1.0.5-x86_64.AppImage` desde la sección [Releases](https://github.com/avaloslucas/popupclip/releases).
+1. Descargá `PopupClip-1.1.0-x86_64.AppImage` desde la sección [Releases](https://github.com/avaloslucas/popupclip/releases).
 2. Dale permisos de ejecución y ejecutalo:
    ```bash
-   chmod +x PopupClip-1.0.5-x86_64.AppImage
-   ./PopupClip-1.0.5-x86_64.AppImage
+   chmod +x PopupClip-1.1.0-x86_64.AppImage
+   ./PopupClip-1.1.0-x86_64.AppImage
    ```
 3. Desde **Preferencias → General** o el menú del **systray**, pulsá **Instalar en el sistema** para integrarlo al menú de GNOME y al inicio automático mediante [appimage-setup](https://github.com/avaloslucas/appimage-setup).
 

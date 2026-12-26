@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "config_version": 2,
+    "ui_language": "auto",  # "auto" | "es" | "en"
     "enabled": True,
     "trigger_on_primary": True,
     "trigger_on_clipboard": False,

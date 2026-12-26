@@ -37,6 +37,7 @@ from .appimage_setup import (
 )
 from .clipboard import ClipboardManager
 from .config import ConfigManager
+from .i18n import set_language, tr
 from .selection_monitor import (
     SelectionMonitor,
     enable_accessibility,
@@ -102,6 +103,7 @@ class PopupClipApp:
         install_css()
 
         self._config = ConfigManager()
+        set_language(self._config.get("ui_language", "auto"))
         self._clipboard = ClipboardManager(self._config)
         self._actions = ActionExecutor(
             self._config,
@@ -118,7 +120,12 @@ class PopupClipApp:
         self._install_busy = False
         self._checking_updates = False
         self._latest_update_info: UpdateInfo | None = None
-        self._update_status_text = f"Versión actual: v{__version__} · {__repo_url__}"
+        self._update_status_text = tr(
+            "Versión actual: v{v} · {url}",
+            "Current version: v{v} · {url}",
+            v=__version__,
+            url=__repo_url__,
+        )
         self._notified_update_version: str = ""
         self._startup_update_timer_id = 0
         self._periodic_update_timer_id = 0
@@ -212,7 +219,10 @@ class PopupClipApp:
                 700,
                 lambda: (
                     self._floating_bar.show_toast(
-                        "Accesibilidad GNOME activada — reinicia Chrome/Firefox una vez para detectar selección",
+                        tr(
+                            "Accesibilidad GNOME activada — reinicia Chrome/Firefox una vez para detectar selección",
+                            "GNOME accessibility enabled — restart Chrome/Firefox once to detect text selection",
+                        ),
                         top_center=True,
                     ),
                     GLib.SOURCE_REMOVE,
@@ -232,14 +242,17 @@ class PopupClipApp:
         self._a11y_just_enabled = True
         self._monitor.ensure_atspi_started()
         self._floating_bar.show_toast(
-            "Accesibilidad activada — reinicia Chrome/Firefox si ya estaban abiertos",
+            tr(
+                "Accesibilidad activada — reinicia Chrome/Firefox si ya estaban abiertos",
+                "Accessibility enabled — restart Chrome/Firefox if already open",
+            ),
             top_center=True,
         )
         self._tray.schedule_rebuild()
 
     def _on_clear_scratchpad(self) -> None:
         self._actions.scratchpad.clear()
-        self._floating_bar.show_toast("Nota de Recortes limpiada ✓", top_center=True)
+        self._floating_bar.show_toast(tr("Nota de Recortes limpiada ✓", "Clippings Note cleared ✓"), top_center=True)
 
     def _refresh_system_views(self) -> None:
         self._tray.schedule_rebuild()
@@ -249,10 +262,18 @@ class PopupClipApp:
     def _on_autostart_toggled(self, enabled: bool) -> None:
         try:
             sync_autostart_entry(enabled)
-            msg = "Inicio automático activado ✓" if enabled else "Inicio automático desactivado"
+            msg = (
+                tr("Inicio automático activado ✓", "Autostart enabled ✓")
+                if enabled
+                else tr("Inicio automático desactivado", "Autostart disabled")
+            )
             self._floating_bar.show_toast(msg, top_center=True)
         except Exception as exc:
-            self._floating_bar.show_toast(f"No se pudo cambiar el inicio automático: {exc}", error=True, top_center=True)
+            self._floating_bar.show_toast(
+                tr("No se pudo cambiar el inicio automático: {err}", "Could not update autostart: {err}", err=exc),
+                error=True,
+                top_center=True,
+            )
         self._refresh_system_views()
 
     def toggle_system_install(self) -> None:
@@ -285,9 +306,16 @@ class PopupClipApp:
         self._install_busy = False
         self._refresh_system_views()
         if ok:
-            self._floating_bar.show_toast("PopupClip instalado en el sistema (appimage-setup) ✓", top_center=True)
+            self._floating_bar.show_toast(
+                tr("PopupClip instalado en el sistema ✓", "PopupClip installed to system ✓"),
+                top_center=True,
+            )
         else:
-            self._floating_bar.show_toast(f"No se pudo instalar: {detail}", error=True, top_center=True)
+            self._floating_bar.show_toast(
+                tr("No se pudo instalar: {err}", "Could not install: {err}", err=detail),
+                error=True,
+                top_center=True,
+            )
 
     def request_uninstall(self) -> None:
         if self._install_busy:
@@ -298,17 +326,25 @@ class PopupClipApp:
             modal=True,
             message_type=Gtk.MessageType.QUESTION,
             buttons=Gtk.ButtonsType.NONE,
-            text="¿Desinstalar PopupClip del sistema?",
+            text=tr("¿Desinstalar PopupClip del sistema?", "Uninstall PopupClip from the system?"),
         )
         dialog.format_secondary_text(
-            "Se eliminará el .AppImage instalado en ~/AppImages, el ícono y la entrada del menú de aplicaciones mediante appimage-setup."
+            tr(
+                "Se eliminará el .AppImage instalado en ~/AppImages, el ícono y la entrada del menú de aplicaciones.",
+                "This will remove the installed .AppImage from ~/AppImages, its icon, and its application menu entry.",
+            )
         )
-        remove_data_cb = Gtk.CheckButton(label="Eliminar también configuración y Nota de Recortes")
+        remove_data_cb = Gtk.CheckButton(
+            label=tr(
+                "Eliminar también configuración y Nota de Recortes",
+                "Also remove settings and Clippings Note",
+            )
+        )
         remove_data_cb.set_margin_start(12)
         remove_data_cb.set_margin_end(12)
         dialog.get_content_area().pack_start(remove_data_cb, False, False, 6)
-        dialog.add_button("Cancelar", Gtk.ResponseType.CANCEL)
-        del_btn = dialog.add_button("Desinstalar", Gtk.ResponseType.ACCEPT)
+        dialog.add_button(tr("Cancelar", "Cancel"), Gtk.ResponseType.CANCEL)
+        del_btn = dialog.add_button(tr("Desinstalar", "Uninstall"), Gtk.ResponseType.ACCEPT)
         del_btn.get_style_context().add_class("destructive-action")
         dialog.show_all()
         resp = dialog.run()
@@ -338,9 +374,16 @@ class PopupClipApp:
         self._install_busy = False
         self._refresh_system_views()
         if ok:
-            self._floating_bar.show_toast("PopupClip desinstalado del sistema ✓", top_center=True)
+            self._floating_bar.show_toast(
+                tr("PopupClip desinstalado del sistema ✓", "PopupClip uninstalled from system ✓"),
+                top_center=True,
+            )
         else:
-            self._floating_bar.show_toast(f"No se pudo desinstalar: {detail}", error=True, top_center=True)
+            self._floating_bar.show_toast(
+                tr("No se pudo desinstalar: {err}", "Could not uninstall: {err}", err=detail),
+                error=True,
+                top_center=True,
+            )
 
     def _on_startup_update_timer(self) -> bool:
         self._startup_update_timer_id = 0
@@ -361,7 +404,10 @@ class PopupClipApp:
             return
         self._checking_updates = True
         if interactive:
-            self._update_status_text = "Buscando actualizaciones en GitHub (avaloslucas/popupclip)…"
+            self._update_status_text = tr(
+                "Buscando actualizaciones en GitHub (avaloslucas/popupclip)…",
+                "Checking GitHub for updates (avaloslucas/popupclip)…",
+            )
         self._refresh_system_views()
 
         def worker() -> None:
@@ -398,12 +444,25 @@ class PopupClipApp:
             if should_notify:
                 self._notified_update_version = info.latest_version
                 send_desktop_notification(
-                    f"Actualización disponible: {__app_name__} v{info.latest_version}",
-                    f"Tenés v{info.current_version}. Abrí el aviso o el ícono del systray para actualizar.",
+                    tr(
+                        "Actualización disponible: {app} v{v}",
+                        "Update available: {app} v{v}",
+                        app=__app_name__,
+                        v=info.latest_version,
+                    ),
+                    tr(
+                        "Tenés v{cur}. Abrí el aviso o el ícono del systray para actualizar.",
+                        "You have v{cur}. Open the dialog or tray icon to update.",
+                        cur=info.current_version,
+                    ),
                     original_gdk_backend=_ORIGINAL_GDK_BACKEND,
                 )
                 self._floating_bar.show_toast(
-                    f"Nueva versión disponible: PopupClip v{info.latest_version}",
+                    tr(
+                        "Nueva versión disponible: PopupClip v{v}",
+                        "New version available: PopupClip v{v}",
+                        v=info.latest_version,
+                    ),
                     top_center=True,
                 )
                 self.open_update_dialog()
@@ -443,7 +502,15 @@ class PopupClipApp:
         try:
             spawn_restarted_appimage(target_path, original_gdk_backend=_ORIGINAL_GDK_BACKEND)
         except Exception as exc:
-            self._floating_bar.show_toast(f"Actualizado, pero no se pudo reiniciar: {exc}", error=True, top_center=True)
+            self._floating_bar.show_toast(
+                tr(
+                    "Actualizado, pero no se pudo reiniciar: {err}",
+                    "Updated, but could not restart: {err}",
+                    err=exc,
+                ),
+                error=True,
+                top_center=True,
+            )
             return
         self.quit()
 
@@ -490,6 +557,22 @@ class PopupClipApp:
     def _on_config_changed(self, key: str, value) -> None:
         if key == "enabled" and not value:
             self._hide_all()
+        elif key == "ui_language":
+            set_language(value)
+            if self._latest_update_info is None:
+                self._update_status_text = tr(
+                    "Versión actual: v{v} · {url}",
+                    "Current version: v{v} · {url}",
+                    v=__version__,
+                    url=__repo_url__,
+                )
+            self._translate_popover.refresh_language()
+            self._send_to_popover.refresh_language()
+            if self._scratchpad_window is not None:
+                self._scratchpad_window.refresh_language()
+            if self._prefs_window is not None:
+                GLib.idle_add(lambda: (self._prefs_window.rebuild_for_language() if self._prefs_window else None, False)[1])
+            self._tray.schedule_rebuild()
 
     def _on_selection(self, text: str, x: int, y: int, bottom_y: int, _source_kind: str) -> None:
         self._tray.schedule_rebuild()
@@ -536,15 +619,20 @@ class PopupClipApp:
         if action_id == "search":
             ok = self._actions.search_text(text, event_time=event_time)
             if ok:
-                self._floating_bar.show_toast("Buscando en el navegador…", anchor_x, bar_y)
+                self._floating_bar.show_toast(tr("Buscando en el navegador…", "Searching in browser…"), anchor_x, bar_y)
             else:
-                self._floating_bar.show_toast("No se pudo abrir el navegador", anchor_x, bar_y, error=True)
+                self._floating_bar.show_toast(
+                    tr("No se pudo abrir el navegador", "Could not open browser"),
+                    anchor_x,
+                    bar_y,
+                    error=True,
+                )
         elif action_id == "copy-plain":
             self._actions.copy_plain_text(
                 text,
                 event_time=event_time,
                 on_synced=lambda: (
-                    self._floating_bar.show_toast("Copiado sin formato ✓", anchor_x, bar_y),
+                    self._floating_bar.show_toast(tr("Copiado sin formato ✓", "Copied as plain text ✓"), anchor_x, bar_y),
                     self._tray.schedule_rebuild(),
                 ),
             )
@@ -552,12 +640,19 @@ class PopupClipApp:
             count = self._actions.open_links(targets, event_time=event_time)
             if count > 0:
                 self._floating_bar.show_toast(
-                    "Abriendo enlace…" if count == 1 else f"Abriendo {count} enlaces…",
+                    tr("Abriendo enlace…", "Opening link…")
+                    if count == 1
+                    else tr("Abriendo {n} enlaces…", "Opening {n} links…", n=count),
                     anchor_x,
                     bar_y,
                 )
             else:
-                self._floating_bar.show_toast("No se pudo abrir el enlace", anchor_x, bar_y, error=True)
+                self._floating_bar.show_toast(
+                    tr("No se pudo abrir el enlace", "Could not open link"),
+                    anchor_x,
+                    bar_y,
+                    error=True,
+                )
         elif action_id == "translate":
             self._translate_popover.show_loading(text, anchor_x, anchor_y, event_time=event_time)
             self._run_translation(text)
@@ -575,7 +670,7 @@ class PopupClipApp:
     def _on_copy_translation(self, translated_text: str, finish_hide: Callable[[], None]) -> None:
         def after_sync() -> None:
             finish_hide()
-            self._floating_bar.show_toast("Traducción copiada ✓")
+            self._floating_bar.show_toast(tr("Traducción copiada ✓", "Translation copied ✓"))
             self._tray.schedule_rebuild()
 
         self._clipboard.write_clipboard(translated_text, has_focus=True, on_synced=after_sync)
@@ -627,7 +722,7 @@ class PopupClipApp:
                     on_done=on_dispatched,
                 )
             except Exception as exc:
-                on_dispatched(False, f"Error al enviar: {exc}")
+                on_dispatched(False, tr("Error al enviar: {err}", "Error sending: {err}", err=exc))
 
         self._clipboard.write_clipboard(text, has_focus=True, on_synced=after_clipboard_sync)
 
@@ -640,7 +735,10 @@ class PopupClipApp:
                 on_copy_all=lambda txt: self._clipboard.write_clipboard(
                     txt,
                     has_focus=True,
-                    on_synced=lambda: self._floating_bar.show_toast("Todos los recortes copiados ✓", top_center=True),
+                    on_synced=lambda: self._floating_bar.show_toast(
+                        tr("Todos los recortes copiados ✓", "All snippets copied ✓"),
+                        top_center=True,
+                    ),
                 ),
                 on_open_in_writer=lambda: self._actions.open_scratchpad_in_app("libreoffice-writer"),
                 on_open_in_editor=lambda: self._actions.open_scratchpad_in_app("texteditor"),

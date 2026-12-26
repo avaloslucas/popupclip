@@ -12,6 +12,7 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, GLib, Gtk
 
 from ..actions import ScratchpadStore
+from ..i18n import tr
 
 
 class ScratchpadWindow(Gtk.Window):
@@ -23,7 +24,7 @@ class ScratchpadWindow(Gtk.Window):
         on_open_in_writer: Callable[[], None],
         on_open_in_editor: Callable[[], None],
     ):
-        super().__init__(title="PopupClip — Nota de Recortes")
+        super().__init__(title=tr("PopupClip — Nota de Recortes", "PopupClip — Clippings Note"))
         self._scratchpad = scratchpad
         self._on_copy_all = on_copy_all
         self._on_open_in_writer = on_open_in_writer
@@ -50,7 +51,7 @@ class ScratchpadWindow(Gtk.Window):
         self._status_lbl.set_xalign(0)
         header.pack_start(self._status_lbl, True, True, 0)
 
-        self._keep_top_btn = Gtk.ToggleButton(label="Siempre arriba")
+        self._keep_top_btn = Gtk.ToggleButton(label=tr("Siempre arriba", "Always on top"))
         self._keep_top_btn.connect("toggled", lambda b: self.set_keep_above(b.get_active()))
         self.connect("show", lambda _w: self.set_keep_above(self._keep_top_btn.get_active()))
         header.pack_start(self._keep_top_btn, False, False, 0)
@@ -75,22 +76,22 @@ class ScratchpadWindow(Gtk.Window):
         # Footer action bar
         footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
 
-        copy_btn = Gtk.Button(label="Copiar todo")
-        copy_btn.get_style_context().add_class("suggested-action")
-        copy_btn.connect("clicked", self._handle_copy_all)
-        footer.pack_start(copy_btn, False, False, 0)
+        self._copy_btn = Gtk.Button(label=tr("Copiar todo", "Copy all"))
+        self._copy_btn.get_style_context().add_class("suggested-action")
+        self._copy_btn.connect("clicked", self._handle_copy_all)
+        footer.pack_start(self._copy_btn, False, False, 0)
 
-        writer_btn = Gtk.Button(label="Abrir en LibreOffice Writer")
-        writer_btn.connect("clicked", lambda _b: (self._flush_save(), self._on_open_in_writer()))
-        footer.pack_start(writer_btn, False, False, 0)
+        self._writer_btn = Gtk.Button(label=tr("Abrir en LibreOffice Writer", "Open in LibreOffice Writer"))
+        self._writer_btn.connect("clicked", lambda _b: (self._flush_save(), self._on_open_in_writer()))
+        footer.pack_start(self._writer_btn, False, False, 0)
 
-        editor_btn = Gtk.Button(label="Editor de texto")
-        editor_btn.connect("clicked", lambda _b: (self._flush_save(), self._on_open_in_editor()))
-        footer.pack_start(editor_btn, False, False, 0)
+        self._editor_btn = Gtk.Button(label=tr("Editor de texto", "Text Editor"))
+        self._editor_btn.connect("clicked", lambda _b: (self._flush_save(), self._on_open_in_editor()))
+        footer.pack_start(self._editor_btn, False, False, 0)
 
-        clear_btn = Gtk.Button(label="Limpiar")
-        clear_btn.connect("clicked", lambda _b: self._scratchpad.clear())
-        footer.pack_end(clear_btn, False, False, 0)
+        self._clear_btn = Gtk.Button(label=tr("Limpiar", "Clear"))
+        self._clear_btn.connect("clicked", lambda _b: self._scratchpad.clear())
+        footer.pack_end(self._clear_btn, False, False, 0)
 
         vbox.pack_start(footer, False, False, 0)
         self.add(vbox)
@@ -100,6 +101,15 @@ class ScratchpadWindow(Gtk.Window):
 
     def _on_store_changed(self) -> None:
         GLib.idle_add(lambda: (self.refresh_from_store(), False)[1])
+
+    def refresh_language(self) -> None:
+        self.set_title(tr("PopupClip — Nota de Recortes", "PopupClip — Clippings Note"))
+        self._keep_top_btn.set_label(tr("Siempre arriba", "Always on top"))
+        self._copy_btn.set_label(tr("Copiar todo", "Copy all"))
+        self._writer_btn.set_label(tr("Abrir en LibreOffice Writer", "Open in LibreOffice Writer"))
+        self._editor_btn.set_label(tr("Editor de texto", "Text Editor"))
+        self._clear_btn.set_label(tr("Limpiar", "Clear"))
+        self.refresh_from_store()
 
     def refresh_from_store(self) -> None:
         content = self._scratchpad.read_text()
@@ -116,9 +126,16 @@ class ScratchpadWindow(Gtk.Window):
                 self._updating_buffer = False
         count = self._scratchpad.count()
         self._status_lbl.set_text(
-            f"Fragmentos acumulados: {count} (se actualiza en vivo con cada envío)"
+            tr(
+                "Fragmentos acumulados: {n} (se actualiza en vivo con cada envío)",
+                "Collected snippets: {n} (updates live on each send)",
+                n=count,
+            )
             if count
-            else "Vacío — selecciona texto en cualquier app y envíalo a «Nota de Recortes»"
+            else tr(
+                "Vacío — selecciona texto en cualquier app y envíalo a «Nota de Recortes»",
+                "Empty — select text in any app and send it to «Clippings Note»",
+            )
         )
 
     def _get_buffer_text(self) -> str:
