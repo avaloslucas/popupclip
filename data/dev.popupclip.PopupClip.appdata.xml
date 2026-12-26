@@ -19,6 +19,16 @@
   </description>
   <launchable type="desktop-id">popupclip.desktop</launchable>
   <releases>
+    <release version="1.0.2" date="2026-12-26">
+      <description>
+        <p>Correcciones de cierre automático del popup: desaparece al instante al desseleccionar texto, hacer clic en otro elemento o cambiar de ventana/pestaña, y corrige el hover congelado por puntero XWayland en FloatingBar.</p>
+      </description>
+    </release>
+    <release version="1.0.1" date="2026-12-26">
+      <description>
+        <p>Correcciones de posicionamiento en GNOME Wayland con escalado fraccional y xwayland-native-scaling: calibración automática de coordenadas AT-SPI, escaneo interno de caracteres U+FFFC, herencia de ancla en selecciones multipárrafo de Chrome y eliminación del bucle de escalada hacia arriba del puntero XWayland.</p>
+      </description>
+    </release>
     <release version="1.0.0" date="2026-12-26">
       <description>
         <p>Versión inicial 1.0.0 con integración GNOME/Wayland/XWayland, traductor inline, envío secuencial y Nota de Recortes.</p>

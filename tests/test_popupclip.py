@@ -198,6 +198,177 @@ class TestConfigAndSecurity(unittest.TestCase):
         self.assertIsNone(validate_screen_point(0, 0))
         self.assertIsNone(validate_screen_point(-50, 100))
 
+    def test_coordinate_scale_calibration_for_fractional_and_hidpi(self):
+        from popupclip.positioning import compute_coordinate_scale, extract_atspi_selection_anchor
+
+        # 1) Standard 100% (GDK == Shell logical): scale 1.0
+        self.assertEqual(
+            compute_coordinate_scale(
+                gdk_total_w=1920,
+                gdk_total_h=1080,
+                shell_logical_w=1920,
+                shell_logical_h=1080,
+                raw_x=800,
+                raw_y=400,
+                frame_w=1920,
+                frame_h=1040,
+            ),
+            (1.0, 1.0),
+        )
+
+        # 2) GNOME xwayland-native-scaling + 125% fractional scaling:
+        # GDK sees 1920x1080, Shell logical is 1536x864, Chrome AT-SPI reports logical coords
+        sx, sy = compute_coordinate_scale(
+            gdk_total_w=1920,
+            gdk_total_h=1080,
+            shell_logical_w=1536,
+            shell_logical_h=864,
+            raw_x=1000,
+            raw_y=500,
+            frame_w=1536,
+            frame_h=830,
+        )
+        self.assertAlmostEqual(sx, 1.25, places=2)
+        self.assertAlmostEqual(sy, 1.25, places=2)
+
+        # 3) Chrome already reporting 2x physical pixels when GDK is 1x logical (1920x1080)
+        sx2, sy2 = compute_coordinate_scale(
+            gdk_total_w=1920,
+            gdk_total_h=1080,
+            shell_logical_w=1920,
+            shell_logical_h=1080,
+            raw_x=2400,
+            raw_y=1200,
+            frame_w=3840,
+            frame_h=2100,
+            monitor_scale_factor=2,
+        )
+        self.assertAlmostEqual(sx2, 0.5, places=2)
+        self.assertAlmostEqual(sy2, 0.5, places=2)
+
+        # 4) Prefer char_extents over broken (0,0,0,0) range_extents
+        class FakeRect:
+            def __init__(self, x, y, w, h):
+                self.x, self.y, self.width, self.height = x, y, w, h
+
+        class FakeText:
+            def get_character_extents(self, idx, _coord):
+                return FakeRect(400, 300, 10, 20) if idx == 0 else FakeRect(520, 300, 10, 20)
+
+            def get_range_extents(self, _s, _e, _coord):
+                return FakeRect(0, 0, 0, 0)
+
+        class FakeSource:
+            def get_parent(self):
+                return None
+
+            def get_role(self):
+                return 0
+
+            def get_component_iface(self):
+                return None
+
+        anchor = extract_atspi_selection_anchor(FakeSource(), FakeText(), 0, 10, shell_screen_size=(1920, 1080))
+        self.assertIsNotNone(anchor)
+        self.assertEqual(anchor.method, "char_extents")
+        self.assertEqual(anchor.x, 465)
+        self.assertEqual(anchor.top_y, 300)
+        self.assertEqual(anchor.bottom_y, 320)
+
+        # 5) Top-left quadrant HiDPI physical pixels still detected via frame_w > gdk_total_w
+        sx3, sy3 = compute_coordinate_scale(
+            gdk_total_w=1920,
+            gdk_total_h=1080,
+            shell_logical_w=1920,
+            shell_logical_h=1080,
+            raw_x=600,
+            raw_y=400,
+            frame_w=3840,
+            frame_h=2100,
+            monitor_scale_factor=2,
+        )
+        self.assertAlmostEqual(sx3, 0.5, places=2)
+        self.assertAlmostEqual(sy3, 0.5, places=2)
+
+        # 6) Anti-climbing: XWayland pointer inside PopupClip's own last FloatingBar rect is rejected
+        from popupclip.positioning import is_point_inside_rects
+
+        own_bar_rect = [(400, 520, 420, 42)]
+        self.assertTrue(is_point_inside_rects(550, 535, own_bar_rect, padding=40))
+        self.assertTrue(is_point_inside_rects(410, 490, own_bar_rect, padding=40))
+        self.assertFalse(is_point_inside_rects(1100, 820, own_bar_rect, padding=40))
+
+        # 7) Chrome U+FFFC scan inward finds valid char extents even when start/end chars return (0,0,0,0)
+        class FakeUfffcText:
+            def get_character_extents(self, idx, _coord):
+                if idx in (0, 9):
+                    return FakeRect(0, 0, 0, 0)
+                return FakeRect(300 + idx * 10, 450, 10, 20)
+
+            def get_range_extents(self, _s, _e, _coord):
+                return FakeRect(0, 0, 0, 0)
+
+        anchor_ufffc = extract_atspi_selection_anchor(FakeSource(), FakeUfffcText(), 0, 10, shell_screen_size=(1920, 1080))
+        self.assertIsNotNone(anchor_ufffc)
+        self.assertEqual(anchor_ufffc.method, "char_extents")
+        self.assertEqual(anchor_ufffc.top_y, 450)
+
+    def test_selection_monitor_dismiss_on_deselect_and_click_elsewhere(self):
+        import time
+        from popupclip.selection_monitor import SelectionMonitor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConfigManager(Path(tmp) / "config.json")
+            mon = SelectionMonitor(cfg, FakeClipboard(), lambda *_a: None, lambda: None)
+            scheduled: list[int] = []
+            mon._schedule_cleared = lambda *, delay_ms=160: scheduled.append(delay_ms)  # type: ignore[method-assign]
+
+            # 1) _should_accept_clear accepts deselect from same app after grace window (no broken proxy identity check)
+            mon._active_selection_app = "google-chrome"
+            mon._last_valid_atspi_at = time.monotonic() - 1.0
+            self.assertTrue(mon._should_accept_clear("google-chrome"))
+
+            # Still blocks during the 220ms grace window right after selection
+            mon._last_valid_atspi_at = time.monotonic()
+            self.assertFalse(mon._should_accept_clear("google-chrome"))
+
+            # 2) Dismiss events (window:activate, focus change, caret moved without selection) trigger clear
+            class FakeApp:
+                def __init__(self, pid):
+                    self._pid = pid
+
+                def get_process_id(self):
+                    return self._pid
+
+            class FakeTextZero:
+                def get_n_selections(self):
+                    return 0
+
+            class FakeEvent:
+                def __init__(self, etype, *, detail1=0, pid=999999):
+                    self.type = etype
+                    self.detail1 = detail1
+                    self.source = self
+                    self._app = FakeApp(pid)
+
+                def get_application(self):
+                    return self._app
+
+                def get_text_iface(self):
+                    return FakeTextZero()
+
+            mon._last_valid_atspi_at = time.monotonic() - 1.0
+            mon._last_emitted_at = time.monotonic() - 1.0
+
+            mon._handle_atspi_dismiss_event(FakeEvent("window:activate"))
+            mon._handle_atspi_dismiss_event(FakeEvent("object:state-changed:focused", detail1=1))
+            mon._handle_atspi_dismiss_event(FakeEvent("object:text-caret-moved"))
+            self.assertEqual(len(scheduled), 3)
+
+            # Own PID events must NOT trigger dismiss
+            mon._handle_atspi_dismiss_event(FakeEvent("window:activate", pid=os.getpid()))
+            self.assertEqual(len(scheduled), 3)
+
 
 class TestSequentialSendToAndUX(unittest.TestCase):
     def test_scratchpad_sequential_append_and_clear(self):

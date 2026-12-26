@@ -25,6 +25,12 @@ from gi.repository import Atspi, Gdk, Gio, GLib
 
 from .clipboard import ClipboardManager
 from .config import ConfigManager, is_app_excluded
+from .positioning import (
+    SelectionAnchor,
+    extract_atspi_selection_anchor,
+    is_point_inside_rects,
+    query_gnome_shell_screen_size,
+)
 
 # Short, stale-safe cap for XWayland PRIMARY button-release polling (~360ms max)
 BUTTON_POLL_MS = 45
@@ -135,6 +141,8 @@ class SelectionMonitor:
         self._own_pid = os.getpid()
 
         self._atspi_listener = None
+        self._dismiss_listener = None
+        self._mouse_listener = None
         self._atspi_active = False
         self._primary_sig_id = 0
         self._clipboard_sig_id = 0
@@ -145,22 +153,28 @@ class SelectionMonitor:
         self._poll_ticks = 0
         self._poll_last_xy: tuple[int, int] = (0, 0)
         self._poll_static_ticks = 0
-        self._pending_payload: tuple[str, int | None, int | None, int | None, str, str] | None = None
+        self._pending_payload: tuple[str, SelectionAnchor | None, str, str] | None = None
 
         self._last_emitted_text = ""
         self._last_emitted_at = 0.0
         self._last_valid_atspi_at = 0.0
         self._active_selection_app = ""
-        self._active_selection_source = None
         self._last_app_name = ""
         self._last_app_time = 0.0
         self._last_err_log_at = 0.0
+
+        self._shell_screen_size: tuple[int, int] | None = None
+        self._last_atspi_mouse: tuple[int, int, float] = (0, 0, 0.0)
+        self._last_valid_atspi_anchor: tuple[SelectionAnchor, float, str] | None = None
+        self._stale_x11_pointer: tuple[int, int] | None = None
+        self._recent_own_rects: list[tuple[int, int, int, int]] = []
 
     @property
     def last_app_name(self) -> str:
         return self._last_app_name
 
     def start(self) -> None:
+        self._shell_screen_size = query_gnome_shell_screen_size()
         self.ensure_atspi_started()
         self._primary_sig_id = self._clipboard.primary_widget.connect(
             "owner-change", self._on_primary_owner_change
@@ -168,6 +182,28 @@ class SelectionMonitor:
         self._clipboard_sig_id = self._clipboard.clipboard_widget.connect(
             "owner-change", self._on_clipboard_owner_change
         )
+
+    def note_own_window_rect(self, x: int, y: int, width: int, height: int) -> None:
+        """Tracks PopupClip's own XWayland window rects so stale pointer inside them never causes climbing."""
+        if width > 0 and height > 0:
+            self._recent_own_rects = [(x, y, width, height), *self._recent_own_rects[:4]]
+
+    def note_popup_hidden(self, rect: tuple[int, int, int, int] | None = None) -> None:
+        """Records XWayland pointer & window rect as a PopupClip window hides so frozen coords are rejected."""
+        if rect is not None:
+            self.note_own_window_rect(*rect)
+        px, py, _ = get_pointer_position_and_state()
+        if px != 0 or py != 0:
+            self._stale_x11_pointer = (px, py)
+
+    def _handle_atspi_mouse_event(self, event) -> None:
+        try:
+            mx = int(getattr(event, "detail1", 0))
+            my = int(getattr(event, "detail2", 0))
+            if mx > 0 or my > 0:
+                self._last_atspi_mouse = (mx, my, time.monotonic())
+        except Exception:
+            pass
 
     def ensure_atspi_started(self) -> bool:
         if self._atspi_active:
@@ -189,6 +225,26 @@ class SelectionMonitor:
                 self._atspi_active = False
                 return False
             self._atspi_listener = listener
+
+            # Dismiss listener: hide floating bar immediately when user clicks elsewhere,
+            # moves caret without selection, focuses another widget, or switches windows/tabs.
+            try:
+                d_listener = Atspi.EventListener.new(self._handle_atspi_dismiss_event)
+                d_listener.register("object:text-caret-moved")
+                d_listener.register("object:state-changed:focused")
+                d_listener.register("window:activate")
+                self._dismiss_listener = d_listener
+            except Exception:
+                self._dismiss_listener = None
+
+            # Optional passive mouse listener (captures real pointer coords when emitted by registryd)
+            try:
+                m_listener = Atspi.EventListener.new(self._handle_atspi_mouse_event)
+                m_listener.register("mouse:button:1r")
+                self._mouse_listener = m_listener
+            except Exception:
+                self._mouse_listener = None
+
             self._atspi_active = True
             print("[PopupClip] AT-SPI2 selection monitor activo (Wayland + XWayland).")
             return True
@@ -213,17 +269,54 @@ class SelectionMonitor:
             self._last_err_log_at = now
             print(f"[PopupClip] AT-SPI event warning: {exc}")
 
-    def _should_accept_clear(self, source, app_name: str) -> bool:
-        # Never dismiss if a fresh selection is already pending or arrived within 400ms
+    def _should_accept_clear(self, app_name: str) -> bool:
+        # Don't dismiss while a brand-new selection is queued or arrived <220ms ago
         if self._pending_payload is not None:
             return False
-        if (time.monotonic() - self._last_valid_atspi_at) < 0.40:
+        if (time.monotonic() - self._last_valid_atspi_at) < 0.22:
             return False
-        if self._active_selection_source is not None and source != self._active_selection_source:
-            return False
+        # Do NOT compare Atspi.Accessible proxy object identity (new wrapper per D-Bus event!)
         if self._active_selection_app and app_name and app_name != self._active_selection_app:
             return False
         return True
+
+    def _handle_atspi_dismiss_event(self, event) -> None:
+        if not self._config.get("enabled", True):
+            return
+        # Grace window right after a real selection so the selection's own caret/focus doesn't cancel it
+        now = time.monotonic()
+        if (now - self._last_valid_atspi_at) < 0.30 or (now - self._last_emitted_at) < 0.30:
+            return
+        if self._pending_payload is not None:
+            return
+
+        source = getattr(event, "source", None)
+        if source is None:
+            return
+        try:
+            app = source.get_application()
+            if app is not None and app.get_process_id() == self._own_pid:
+                return
+        except Exception:
+            return
+
+        etype = str(getattr(event, "type", "") or "")
+        if etype == "window:activate":
+            self._schedule_cleared(delay_ms=60)
+            return
+
+        if etype == "object:state-changed:focused":
+            if int(getattr(event, "detail1", 0) or 0) == 1:
+                self._schedule_cleared(delay_ms=80)
+            return
+
+        if etype == "object:text-caret-moved":
+            try:
+                text_iface = source.get_text_iface()
+                if text_iface is not None and text_iface.get_n_selections() == 0:
+                    self._schedule_cleared(delay_ms=80)
+            except Exception:
+                pass
 
     def _handle_atspi_event(self, event) -> None:
         if not self._config.get("enabled", True) or not self._config.get("trigger_on_primary", True):
@@ -257,40 +350,38 @@ class SelectionMonitor:
                 return
             n_sel = text_iface.get_n_selections()
             if n_sel <= 0:
-                if self._should_accept_clear(source, app_name):
-                    self._schedule_cleared()
+                if self._should_accept_clear(app_name):
+                    self._schedule_cleared(delay_ms=80)
                 return
 
             sel = text_iface.get_selection(0)
             start, end = int(sel.start_offset), int(sel.end_offset)
             if end <= start:
-                if self._should_accept_clear(source, app_name):
-                    self._schedule_cleared()
+                if self._should_accept_clear(app_name):
+                    self._schedule_cleared(delay_ms=80)
                 return
 
             selected = text_iface.get_text(start, end) or ""
             if not selected.strip():
+                if self._should_accept_clear(app_name):
+                    self._schedule_cleared(delay_ms=80)
                 return
 
             self._last_valid_atspi_at = time.monotonic()
-            self._active_selection_source = source
             self._cancel_clear_timer()
 
-            pos_x: int | None = None
-            pos_y: int | None = None
-            bottom_y: int | None = None
-            try:
-                rect = text_iface.get_range_extents(start, end, Atspi.CoordType.SCREEN)
-                if rect and (rect.width > 0 or rect.height > 0):
-                    cx = int(rect.x + rect.width // 2)
-                    cy = int(rect.y)
-                    validated = validate_screen_point(cx, cy)
-                    if validated is not None:
-                        pos_x, pos_y = validated
-                        validated_bot = validate_screen_point(cx, int(rect.y + rect.height))
-                        bottom_y = validated_bot[1] if validated_bot is not None else pos_y + max(20, int(rect.height))
-            except Exception:
-                pass
+            if self._shell_screen_size is None:
+                self._shell_screen_size = query_gnome_shell_screen_size()
+
+            anchor = extract_atspi_selection_anchor(
+                source,
+                text_iface,
+                start,
+                end,
+                shell_screen_size=self._shell_screen_size,
+            )
+            if anchor is not None:
+                self._last_valid_atspi_anchor = (anchor, time.monotonic(), app_name)
 
             # In Firefox/Chrome/LibreOffice rich text, AT-SPI may emit U+FFFC for embedded objects.
             # Try PRIMARY selection with a short timeout guard so a stalled X11 request never drops the event!
@@ -303,7 +394,7 @@ class SelectionMonitor:
                         return
                     resolved["done"] = True
                     if chosen_text:
-                        self._schedule_emit(chosen_text, pos_x, pos_y, bottom_y, "atspi", app_name)
+                        self._schedule_emit(chosen_text, anchor, "atspi", app_name)
 
                 def on_timeout() -> bool:
                     finish_ufffc(fallback_clean)
@@ -315,7 +406,6 @@ class SelectionMonitor:
                     if not resolved["done"]:
                         GLib.source_remove(tid)
                     p = (primary_text or "").strip()
-                    # Only prefer PRIMARY if non-empty and not completely unrelated stale text
                     if p and (not fallback_clean or fallback_clean[:12].lower() in p.lower() or len(fallback_clean) < 4):
                         finish_ufffc(p)
                     else:
@@ -324,7 +414,7 @@ class SelectionMonitor:
                 self._clipboard.read_primary_async(on_primary_text)
                 return
 
-            self._schedule_emit(selected, pos_x, pos_y, bottom_y, "atspi", app_name)
+            self._schedule_emit(selected, anchor, "atspi", app_name)
         except Exception as exc:
             self._log_atspi_error(exc)
             return
@@ -337,10 +427,13 @@ class SelectionMonitor:
 
         def on_text(text: str) -> None:
             if not text or not text.strip():
+                # Selection was cleared in GTK/XWayland/Wayland app
+                if self._pending_payload is None and (time.monotonic() - self._last_valid_atspi_at) > 0.25:
+                    self._schedule_cleared(delay_ms=80)
                 return
             if self._clipboard.has_active_toplevel_focus() or self._is_recent_excluded_app():
                 return
-            self._schedule_emit(text, None, None, None, "primary", "")
+            self._schedule_emit(text, None, "primary", "")
 
         self._clipboard.read_primary_async(on_text)
 
@@ -357,13 +450,13 @@ class SelectionMonitor:
                 return
             if self._clipboard.is_own_recent_write(text):
                 return
-            self._schedule_emit(text, None, None, None, "clipboard", "")
+            self._schedule_emit(text, None, "clipboard", "")
 
         self._clipboard.read_clipboard_async(on_text)
 
-    def _schedule_cleared(self) -> None:
+    def _schedule_cleared(self, *, delay_ms: int = CLEAR_DEBOUNCE_MS) -> None:
         self._cancel_clear_timer()
-        self._clear_debounce_id = GLib.timeout_add(CLEAR_DEBOUNCE_MS, self._fire_cleared)
+        self._clear_debounce_id = GLib.timeout_add(delay_ms, self._fire_cleared)
 
     def _fire_cleared(self) -> bool:
         self._clear_debounce_id = 0
@@ -380,24 +473,27 @@ class SelectionMonitor:
     def _schedule_emit(
         self,
         text: str,
-        pos_x: int | None,
-        pos_y: int | None,
-        bottom_y: int | None,
+        anchor: SelectionAnchor | None,
         source_kind: str,
         app_name: str,
     ) -> None:
         self._cancel_clear_timer()
 
-        # Preserve AT-SPI's exact coordinates and app_name if PRIMARY arrives right after for the same text
-        if self._pending_payload is not None and source_kind == "primary":
-            prev_text, prev_x, prev_y, prev_bot, prev_kind, prev_app = self._pending_payload
-            if prev_kind == "atspi" and prev_text.strip() == text.strip():
-                pos_x = prev_x if pos_x is None else pos_x
-                pos_y = prev_y if pos_y is None else pos_y
-                bottom_y = prev_bot if bottom_y is None else bottom_y
-                app_name = prev_app or app_name
+        # Preserve AT-SPI's calibrated anchor when PRIMARY arrives for a multi-node selection
+        # (in Chrome/Firefox, AT-SPI reports per-node text while PRIMARY has all selected paragraphs!)
+        if source_kind == "primary" and anchor is None:
+            if self._pending_payload is not None:
+                _prev_text, prev_anchor, prev_kind, prev_app = self._pending_payload
+                if prev_kind == "atspi" and prev_anchor is not None:
+                    anchor = prev_anchor
+                    app_name = prev_app or app_name
+            if anchor is None and self._last_valid_atspi_anchor is not None:
+                saved_anchor, saved_at, saved_app = self._last_valid_atspi_anchor
+                if (time.monotonic() - saved_at) <= 1.2:
+                    anchor = saved_anchor
+                    app_name = saved_app or app_name
 
-        self._pending_payload = (text, pos_x, pos_y, bottom_y, source_kind, app_name)
+        self._pending_payload = (text, anchor, source_kind, app_name)
         self._clear_timers()
 
         debounce_ms = max(40, int(self._config.get("debounce_ms", 200)))
@@ -408,12 +504,8 @@ class SelectionMonitor:
         if self._pending_payload is None:
             return GLib.SOURCE_REMOVE
 
-        _, _, _, _, source_kind, _ = self._pending_payload
+        _, _, source_kind, _ = self._pending_payload
 
-        # CRITICAL Wayland/XWayland fix:
-        # Never block AT-SPI selections on XWayland's BUTTON1_MASK (which freezes at 1 when focus
-        # moves from an XWayland popover to a Wayland app!). AT-SPI already fires continuously
-        # during mouse drags and naturally resets the debounce timer until dragging stops.
         if source_kind == "primary":
             px, py, mod_state = get_pointer_position_and_state()
             button1_down = (mod_state & int(Gdk.ModifierType.BUTTON1_MASK)) != 0
@@ -432,7 +524,6 @@ class SelectionMonitor:
         px, py, mod_state = get_pointer_position_and_state()
         button1_down = (mod_state & int(Gdk.ModifierType.BUTTON1_MASK)) != 0
 
-        # If pointer coordinates aren't moving at all, XWayland has stale state over a Wayland window -> bail immediately!
         if (px, py) == self._poll_last_xy:
             self._poll_static_ticks += 1
         else:
@@ -445,16 +536,40 @@ class SelectionMonitor:
             return GLib.SOURCE_REMOVE
         return GLib.SOURCE_CONTINUE
 
+    def _resolve_fallback_anchor(self) -> SelectionAnchor:
+        # 1. Recent valid AT-SPI selection anchor (e.g. multi-paragraph selection where PRIMARY fired last)
+        if self._last_valid_atspi_anchor is not None:
+            saved_anchor, saved_at, _saved_app = self._last_valid_atspi_anchor
+            if (time.monotonic() - saved_at) <= 1.2:
+                return saved_anchor
+
+        # 2. Fresh AT-SPI mouse release coordinate (if available within last 2s)
+        mx, my, mt = self._last_atspi_mouse
+        if (time.monotonic() - mt) <= 2.0 and (mx > 0 or my > 0):
+            return SelectionAnchor(mx, my, my, "atspi_mouse", f"mouse=({mx},{my})")
+
+        # 3. XWayland pointer — ONLY if it's NOT zero, NOT frozen at hide pos, AND NOT inside
+        # PopupClip's own recent window rects (eliminates the "cada vez más arriba" climbing loop!)
+        ptr_x, ptr_y, _ = get_pointer_position_and_state()
+        is_zero = (ptr_x == 0 and ptr_y == 0)
+        is_frozen = self._stale_x11_pointer is not None and (ptr_x, ptr_y) == self._stale_x11_pointer
+        is_inside_own = is_point_inside_rects(ptr_x, ptr_y, self._recent_own_rects, padding=40)
+        if not is_zero and not is_frozen and not is_inside_own:
+            return SelectionAnchor(ptr_x, ptr_y, ptr_y, "pointer", f"ptr=({ptr_x},{ptr_y})")
+
+        # 4. Clean predictable non-climbing anchor on primary monitor
+        fx, fy = _primary_monitor_fallback_anchor()
+        return SelectionAnchor(fx, fy, fy, "fallback", f"rejected_stale_ptr=({ptr_x},{ptr_y})")
+
     def _flush_pending(self, *, force: bool) -> None:
         payload = self._pending_payload
         self._pending_payload = None
         if payload is None:
             return
 
-        # Cancel any queued clear timer before showing the bar (eliminates clear-vs-flush race!)
         self._cancel_clear_timer()
 
-        text, pos_x, pos_y, bottom_y, source_kind, app_name = payload
+        text, anchor, source_kind, app_name = payload
         if not force and not self._config.get("enabled", True):
             return
         if not force and (self._is_excluded(app_name) or (not app_name and self._is_recent_excluded_app())):
@@ -475,19 +590,14 @@ class SelectionMonitor:
         if app_name:
             self._active_selection_app = app_name
 
-        if pos_x is not None and pos_y is not None:
-            x, y = pos_x, pos_y
-            bot = bottom_y if bottom_y is not None else y
-        else:
-            ptr_x, ptr_y, _ = get_pointer_position_and_state()
-            if ptr_x == 0 and ptr_y == 0:
-                x, y = _primary_monitor_fallback_anchor()
-            else:
-                x, y = ptr_x, ptr_y
-            bot = y
+        resolved = anchor if anchor is not None else self._resolve_fallback_anchor()
+        print(
+            f"[PopupClip] Pos(app='{app_name or source_kind}', method={resolved.method}, "
+            f"xy=({resolved.x},{resolved.top_y}..{resolved.bottom_y}), {resolved.raw_info})"
+        )
 
         self._clipboard.record_history(text)
-        self._on_selection(text, x, y, bot, source_kind)
+        self._on_selection(text, resolved.x, resolved.top_y, resolved.bottom_y, source_kind)
 
     def summon_manually(self) -> None:
         """Invokes PopupClip with current PRIMARY selection or CLIPBOARD."""
@@ -525,6 +635,19 @@ class SelectionMonitor:
     def stop(self) -> None:
         self._clear_timers()
         self._cancel_clear_timer()
+        if self._dismiss_listener is not None:
+            for ev in ("object:text-caret-moved", "object:state-changed:focused", "window:activate"):
+                try:
+                    self._dismiss_listener.deregister(ev)
+                except Exception:
+                    pass
+            self._dismiss_listener = None
+        if self._mouse_listener is not None:
+            try:
+                self._mouse_listener.deregister("mouse:button:1r")
+            except Exception:
+                pass
+            self._mouse_listener = None
         if self._atspi_listener is not None:
             try:
                 self._atspi_listener.deregister("object:text-selection-changed")

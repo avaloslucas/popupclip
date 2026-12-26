@@ -132,7 +132,16 @@ class PopupClipApp:
                     "selecciones en Wayland. Si Chrome/Firefox ya estaban abiertos, reinícialos una vez."
                 )
 
-        self._floating_bar = FloatingBar(self._config, on_action=self._handle_action)
+        self._floating_bar = FloatingBar(
+            self._config,
+            on_action=self._handle_action,
+            on_geometry_changed=lambda x, y, w, h: self._monitor.note_own_window_rect(x, y, w, h)
+            if hasattr(self, "_monitor")
+            else None,
+            on_hidden=lambda rect: self._monitor.note_popup_hidden(rect)
+            if hasattr(self, "_monitor")
+            else None,
+        )
 
         self._translate_popover = TranslatePopover(
             self._config,
@@ -141,7 +150,7 @@ class PopupClipApp:
             on_swap=self._on_swap_translation,
             on_retry=lambda src: self._run_translation(src),
             on_open_prefs=lambda ts: self.open_preferences(event_time=ts),
-            on_close=lambda: self._translator.cancel(),
+            on_close=self._on_popover_closed,
         )
 
         self._send_to_popover = SendToPopover(
@@ -151,7 +160,7 @@ class PopupClipApp:
             get_scratchpad_count=self._actions.scratchpad.count,
             on_open_scratchpad=lambda ts: self.open_scratchpad_window(event_time=ts),
             on_select=self._on_send_to_selected,
-            on_close=lambda: None,
+            on_close=self._on_popover_closed,
         )
 
         self._monitor = SelectionMonitor(
@@ -213,6 +222,10 @@ class PopupClipApp:
             GLib.idle_add(lambda: (self.open_preferences(), False)[1])
 
         print("[PopupClip] Iniciado en systray (Wayland + XWayland). Selecciona texto para ver la barra.")
+
+    def _on_popover_closed(self) -> None:
+        self._translator.cancel()
+        self._monitor.note_popup_hidden()
 
     def _on_accessibility_enabled(self) -> None:
         self._a11y_just_enabled = True
@@ -485,7 +498,9 @@ class PopupClipApp:
         if self._floating_bar.hovered:
             return
         if not self._translate_popover.visible and not self._send_to_popover.visible:
-            self._floating_bar.hide()
+            if self._floating_bar.visible:
+                self._floating_bar.hide()
+                self._monitor.note_popup_hidden()
 
     def _on_select_history_item(self, text: str) -> None:
         x, y, _ = get_pointer_position_and_state()

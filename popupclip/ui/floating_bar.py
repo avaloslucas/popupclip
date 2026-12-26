@@ -47,9 +47,14 @@ class FloatingBar:
         self,
         config: ConfigManager,
         on_action: Callable[[str, dict[str, Any]], None],
+        on_geometry_changed: Callable[[int, int, int, int], None] | None = None,
+        on_hidden: Callable[[tuple[int, int, int, int] | None], None] | None = None,
     ):
         self._config = config
         self._on_action = on_action
+        self._on_geometry_changed = on_geometry_changed
+        self._on_hidden = on_hidden
+        self._last_rect: tuple[int, int, int, int] | None = None
 
         self._hovered = False
         self._auto_hide_id = 0
@@ -108,21 +113,6 @@ class FloatingBar:
     def hovered(self) -> bool:
         return self._hovered
 
-    def _pointer_inside_bar(self) -> bool:
-        if not self.visible:
-            return False
-        display = Gdk.Display.get_default()
-        if display is None:
-            return False
-        seat = display.get_default_seat()
-        pointer = seat.get_pointer() if seat else None
-        if pointer is None:
-            return False
-        _screen, px, py = pointer.get_position()
-        wx, wy = self._win.get_position()
-        alloc = self._win.get_allocation()
-        return wx <= px <= wx + alloc.width and wy <= py <= wy + alloc.height
-
     def _on_enter(self, _w, _e) -> bool:
         self._hovered = True
         self._cancel_auto_hide()
@@ -131,8 +121,10 @@ class FloatingBar:
     def _on_leave(self, _w, event) -> bool:
         if event.detail == Gdk.NotifyType.INFERIOR:
             return False
-        # Ignore synthetic leave events caused by GTK button tooltips popping up over the bar
-        if self._pointer_inside_bar():
+        # Do NOT query XWayland pointer.get_position() here: when moving back onto a
+        # native Wayland window (Chrome/Firefox/etc.), XWayland freezes pointer coords
+        # inside FloatingBar forever, which previously prevented _hovered from clearing!
+        if event.mode == Gdk.CrossingMode.GRAB:
             return False
         self._hovered = False
         if self.visible:
@@ -217,6 +209,9 @@ class FloatingBar:
             prefer_above=prefer_above,
         )
         _raise_and_position_popup(self._win, pos_x, pos_y, width, height)
+        self._last_rect = (pos_x, pos_y, width, height)
+        if self._on_geometry_changed:
+            self._on_geometry_changed(pos_x, pos_y, width, height)
         self._schedule_auto_hide()
 
     def _handle_click(self, action_id: str) -> None:
@@ -278,12 +273,15 @@ class FloatingBar:
         return GLib.SOURCE_REMOVE
 
     def hide(self) -> None:
+        was_visible = self._win.get_visible()
         self._cancel_auto_hide()
         self._hovered = False
         self._win.hide()
         display = Gdk.Display.get_default()
         if display is not None:
             display.flush()
+        if was_visible and self._on_hidden:
+            self._on_hidden(self._last_rect)
 
     def _schedule_auto_hide(self) -> None:
         self._cancel_auto_hide()
@@ -294,7 +292,7 @@ class FloatingBar:
 
     def _on_auto_hide(self) -> bool:
         self._auto_hide_id = 0
-        if not self._hovered and not self._pointer_inside_bar():
+        if not self._hovered:
             self.hide()
         else:
             self._schedule_auto_hide()

@@ -1,15 +1,14 @@
-# PopupClip (v1.0.0)
+# PopupClip (v1.0.2)
 
 Mini barra flotante nativa para **Linux / GNOME (Wayland + XWayland)** integrada al *system tray* (`AyatanaAppIndicator3`) y al portapapeles de GNOME, sin necesidad de `gnome-extensions`. Al seleccionar texto en cualquier ventana, aparece junto al cursor una barra flotante sin robar foco con acciones instantáneas.
 
-📦 **Descargar `.AppImage` para Linux:** [Último Release (v1.0.0)](https://github.com/avaloslucas/popupclip/releases/latest)
+📦 **Descargar `.AppImage` para Linux:** [Último Release (v1.0.2)](https://github.com/avaloslucas/popupclip/releases/latest)
 
-## Novedades de la última versión (v1.0.0)
+## Novedades de la última versión (v1.0.2)
 
-- **Primera publicación oficial (`v1.0.0`) en formato `.AppImage` liviano y autocontenido:** runtime Type-2 nativo sin dependencia de `libfuse2`, con ícono SVG y metadatos AppStream.
-- **Acciones instantáneas al seleccionar texto (Wayland + XWayland):** búsqueda web configurable, copia de texto plano limpio UTF-8 sin formato, traductor flotante inline (auto-cambio **Español ↔ Inglés** con Google Translate, LibreTranslate, DeepL o CLI), apertura directa de enlaces/correos/rutas y menú buscable **"Enviar a otra app"** con pegado secuencial (LibreOffice UNO / AT-SPI2) y **Nota de Recortes** en vivo.
-- **Instalación y desinstalación en 1 clic (`appimage-setup` embebido):** botón dinámico **Instalar / Desinstalar del sistema** en Preferencias y en el systray, con integración al menú de GNOME e inicio automático opcional.
-- **Actualizador integrado desde GitHub Releases:** verificación automática y manual de nuevas versiones, notificación de escritorio, descarga verificada por **SHA-256** y reinicio limpio.
+- **Ocultado inmediato y sin *hover* congelado (`v1.0.2`):** la barra flotante se cierra al instante al desseleccionar texto (corrigiendo identidad de proxies AT-SPI y detectando vaciado de `PRIMARY`), al hacer clic fuera, mover el cursor sin selección o cambiar de ventana/pestaña (`object:text-caret-moved`, `object:state-changed:focused`, `window:activate`), y se resolvió el *hover* congelado en `FloatingBar` por coordenadas XWayland estancadas sobre ventanas Wayland.
+- **Posicionamiento preciso en Wayland / HiDPI / escalado fraccional (`v1.0.1`):** nuevo módulo `positioning.py` con calibración automática para `scale-monitor-framebuffer` y `xwayland-native-scaling`, prioridad a `get_character_extents()` (saltando `U+FFFC`) con respaldo `hypertext`, herencia del ancla AT-SPI en selecciones multipárrafo y eliminación del bucle «cada vez más arriba».
+- **Empaquetado más limpio:** exclusión de archivos `*.conflict-*` y generación automática de checksum `.sha256` en `scripts/build-appimage.sh`. Ver historial completo en [CHANGELOG.md](CHANGELOG.md).
 
 ## Características principales
 
@@ -19,11 +18,11 @@ Mini barra flotante nativa para **Linux / GNOME (Wayland + XWayland)** integrada
 
 ## Instalación rápida (Linux `.AppImage`)
 
-1. Descargá `PopupClip-1.0.0-x86_64.AppImage` desde la sección [Releases](https://github.com/avaloslucas/popupclip/releases).
+1. Descargá `PopupClip-1.0.2-x86_64.AppImage` desde la sección [Releases](https://github.com/avaloslucas/popupclip/releases).
 2. Dale permisos de ejecución y ejecutalo:
    ```bash
-   chmod +x PopupClip-1.0.0-x86_64.AppImage
-   ./PopupClip-1.0.0-x86_64.AppImage
+   chmod +x PopupClip-1.0.2-x86_64.AppImage
+   ./PopupClip-1.0.2-x86_64.AppImage
    ```
 3. Desde **Preferencias → General** o el menú del **systray**, pulsá **Instalar en el sistema** para integrarlo al menú de GNOME y al inicio automático mediante [appimage-setup](https://github.com/avaloslucas/appimage-setup).
 

@@ -7,7 +7,8 @@ __pycache__/
 build/
 dist/
 
-# Local / OS files
+# Local / OS / sync conflict files
 .DS_Store
 *.log
 *.tmp
+*.conflict-*

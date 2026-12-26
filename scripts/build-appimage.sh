@@ -18,10 +18,14 @@ mkdir -p "$APPDIR/usr/bin" \
          "$APPDIR/usr/share/metainfo" \
          "$DIST_DIR"
 
-# 1. Copiar código fuente Python limpio (sin __pycache__)
+# Limpiar versiones anteriores y residuos en dist/ para dejar siempre solo la última .AppImage
+rm -f "$DIST_DIR"/PopupClip-*.AppImage "$DIST_DIR"/PopupClip-*.AppImage.sha256 "$DIST_DIR"/*.conflict-*
+
+# 1. Copiar código fuente Python limpio (sin __pycache__ ni conflictos)
 cp -r "$ROOT_DIR/popupclip" "$APPDIR/usr/lib/popupclip/popupclip"
 find "$APPDIR/usr/lib/popupclip" -name "__pycache__" -type d -exec rm -rf {} +
 find "$APPDIR/usr/lib/popupclip" -name "*.pyc" -delete
+find "$APPDIR/usr/lib/popupclip" -name "*.conflict-*" -delete
 
 # 2. Copiar ícono SVG, metadatos AppStream y herramienta appimage-setup embebida
 cp "$ROOT_DIR/data/popupclip.svg" "$APPDIR/popupclip.svg"
@@ -102,9 +106,14 @@ open(p, "wb").write(data)
     chmod +x "$OUT_APPIMAGE"
 fi
 
+# 6. Generar checksum SHA-256 para el actualizador y limpiar artefactos temporales de build/
+OUT_NAME="$(basename "$OUT_APPIMAGE")"
+(cd "$DIST_DIR" && sha256sum "$OUT_NAME" > "${OUT_NAME}.sha256")
+rm -rf "$BUILD_DIR"
+
 echo ""
 echo "AppImage generado correctamente:"
-ls -lh "$OUT_APPIMAGE"
+ls -lh "$OUT_APPIMAGE" "${OUT_APPIMAGE}.sha256"
 echo ""
 echo "Prueba rápida:"
 echo "  $OUT_APPIMAGE --version"
