@@ -315,24 +315,26 @@ class TestConfigAndSecurity(unittest.TestCase):
 
     def test_selection_monitor_dismiss_on_deselect_and_click_elsewhere(self):
         import time
+        import gi
+
+        gi.require_version("Atspi", "2.0")
+        from gi.repository import Atspi
         from popupclip.selection_monitor import SelectionMonitor
 
         with tempfile.TemporaryDirectory() as tmp:
             cfg = ConfigManager(Path(tmp) / "config.json")
-            mon = SelectionMonitor(cfg, FakeClipboard(), lambda *_a: None, lambda: None)
-            scheduled: list[int] = []
-            mon._schedule_cleared = lambda *, delay_ms=160: scheduled.append(delay_ms)  # type: ignore[method-assign]
+            cleared_count: list[int] = []
+            mon = SelectionMonitor(cfg, FakeClipboard(), lambda *_a: None, lambda: cleared_count.append(1))
 
-            # 1) _should_accept_clear accepts deselect from same app after grace window (no broken proxy identity check)
+            # 1) _should_accept_clear accepts deselect from same app after grace window
             mon._active_selection_app = "google-chrome"
             mon._last_valid_atspi_at = time.monotonic() - 1.0
             self.assertTrue(mon._should_accept_clear("google-chrome"))
 
-            # Still blocks during the 220ms grace window right after selection
             mon._last_valid_atspi_at = time.monotonic()
             self.assertFalse(mon._should_accept_clear("google-chrome"))
 
-            # 2) Dismiss events (window:activate, focus change, caret moved without selection) trigger clear
+            # 2) Dismiss events with libatspi colon subtypes trigger immediate clear
             class FakeApp:
                 def __init__(self, pid):
                     self._pid = pid
@@ -340,9 +342,32 @@ class TestConfigAndSecurity(unittest.TestCase):
                 def get_process_id(self):
                     return self._pid
 
-            class FakeTextZero:
+            class FakeSel:
+                def __init__(self, s, e):
+                    self.start_offset = s
+                    self.end_offset = e
+
+            class FakeText:
+                def __init__(self, n_sel=0):
+                    self.n_sel = n_sel
+
                 def get_n_selections(self):
-                    return 0
+                    return self.n_sel
+
+                def get_selection(self, _i):
+                    return FakeSel(0, 5) if self.n_sel > 0 else FakeSel(0, 0)
+
+            class FakeStateSet:
+                def __init__(self, showing=True, defunct=False):
+                    self.showing = showing
+                    self.defunct = defunct
+
+                def contains(self, st):
+                    if st == Atspi.StateType.SHOWING:
+                        return self.showing
+                    if st == Atspi.StateType.DEFUNCT:
+                        return self.defunct
+                    return False
 
             class FakeEvent:
                 def __init__(self, etype, *, detail1=0, pid=999999):
@@ -350,24 +375,42 @@ class TestConfigAndSecurity(unittest.TestCase):
                     self.detail1 = detail1
                     self.source = self
                     self._app = FakeApp(pid)
+                    self._text = FakeText(0)
+                    self._states = FakeStateSet()
 
                 def get_application(self):
                     return self._app
 
                 def get_text_iface(self):
-                    return FakeTextZero()
+                    return self._text
+
+                def get_state_set(self):
+                    return self._states
 
             mon._last_valid_atspi_at = time.monotonic() - 1.0
             mon._last_emitted_at = time.monotonic() - 1.0
 
-            mon._handle_atspi_dismiss_event(FakeEvent("window:activate"))
+            mon._handle_atspi_dismiss_event(FakeEvent("window:activate:"))
+            mon._handle_atspi_dismiss_event(FakeEvent("window:deactivate:"))
             mon._handle_atspi_dismiss_event(FakeEvent("object:state-changed:focused", detail1=1))
             mon._handle_atspi_dismiss_event(FakeEvent("object:text-caret-moved"))
-            self.assertEqual(len(scheduled), 3)
+            self.assertEqual(len(cleared_count), 4)
 
             # Own PID events must NOT trigger dismiss
-            mon._handle_atspi_dismiss_event(FakeEvent("window:activate", pid=os.getpid()))
-            self.assertEqual(len(scheduled), 3)
+            mon._handle_atspi_dismiss_event(FakeEvent("window:activate:", pid=os.getpid()))
+            self.assertEqual(len(cleared_count), 4)
+
+            # 3) Active watcher detects Chrome click-to-deselect (n_sel drops 1 -> 0 without event)
+            live_node = FakeEvent("dummy")
+            live_node._text = FakeText(1)
+            mon._active_selection_node = live_node
+            self.assertTrue(mon._check_active_node_still_selected())
+
+            live_node._text = FakeText(0)
+            self.assertFalse(mon._check_active_node_still_selected())
+            mon._poll_active_selection()
+            self.assertEqual(len(cleared_count), 5)
+            self.assertIsNone(mon._active_selection_node)
 
 
 class TestSequentialSendToAndUX(unittest.TestCase):

@@ -35,7 +35,8 @@ from .positioning import (
 # Short, stale-safe cap for XWayland PRIMARY button-release polling (~360ms max)
 BUTTON_POLL_MS = 45
 BUTTON_POLL_MAX_TICKS = 8
-CLEAR_DEBOUNCE_MS = 160
+CLEAR_DEBOUNCE_MS = 35
+ACTIVE_WATCH_MS = 90
 PRIMARY_FALLBACK_TIMEOUT_MS = 150
 
 
@@ -150,6 +151,7 @@ class SelectionMonitor:
         self._debounce_id = 0
         self._button_poll_id = 0
         self._clear_debounce_id = 0
+        self._active_watch_id = 0
         self._poll_ticks = 0
         self._poll_last_xy: tuple[int, int] = (0, 0)
         self._poll_static_ticks = 0
@@ -159,6 +161,7 @@ class SelectionMonitor:
         self._last_emitted_at = 0.0
         self._last_valid_atspi_at = 0.0
         self._active_selection_app = ""
+        self._active_selection_node = None
         self._last_app_name = ""
         self._last_app_time = 0.0
         self._last_err_log_at = 0.0
@@ -189,19 +192,72 @@ class SelectionMonitor:
             self._recent_own_rects = [(x, y, width, height), *self._recent_own_rects[:4]]
 
     def note_popup_hidden(self, rect: tuple[int, int, int, int] | None = None) -> None:
-        """Records XWayland pointer & window rect as a PopupClip window hides so frozen coords are rejected."""
+        """Records XWayland pointer & window rect as a PopupClip window hides, and stops active watcher."""
+        self._stop_active_watch()
         if rect is not None:
             self.note_own_window_rect(*rect)
         px, py, _ = get_pointer_position_and_state()
         if px != 0 or py != 0:
             self._stale_x11_pointer = (px, py)
 
+    def _start_active_watch(self) -> None:
+        """Runs a lightweight 90ms poll ONLY while FloatingBar is visible to catch instant deselects
+        in apps (like Chrome/Electron on Wayland) that don't emit events when clicking blank space."""
+        self._stop_active_watch()
+        if self._active_selection_node is None:
+            return
+        self._active_watch_id = GLib.timeout_add(ACTIVE_WATCH_MS, self._poll_active_selection)
+
+    def _stop_active_watch(self) -> None:
+        if self._active_watch_id:
+            GLib.source_remove(self._active_watch_id)
+            self._active_watch_id = 0
+
+    def _check_active_node_still_selected(self) -> bool:
+        """Returns True if the tracked AT-SPI node still has a live, visible text selection."""
+        node = self._active_selection_node
+        if node is None:
+            return True
+        try:
+            states = node.get_state_set()
+            if states is not None:
+                if states.contains(Atspi.StateType.DEFUNCT) or not states.contains(Atspi.StateType.SHOWING):
+                    return False
+            text_iface = node.get_text_iface()
+            if text_iface is None:
+                return False
+            if text_iface.get_n_selections() <= 0:
+                return False
+            sel = text_iface.get_selection(0)
+            if int(sel.end_offset) <= int(sel.start_offset):
+                return False
+            return True
+        except Exception:
+            return False
+
+    def _poll_active_selection(self) -> bool:
+        if self._pending_payload is not None:
+            return GLib.SOURCE_CONTINUE
+        if not self._check_active_node_still_selected():
+            self._active_watch_id = 0
+            self._active_selection_node = None
+            self._emit_cleared_now()
+            return GLib.SOURCE_REMOVE
+        return GLib.SOURCE_CONTINUE
+
     def _handle_atspi_mouse_event(self, event) -> None:
         try:
+            etype = str(getattr(event, "type", "") or "")
             mx = int(getattr(event, "detail1", 0))
             my = int(getattr(event, "detail2", 0))
             if mx > 0 or my > 0:
                 self._last_atspi_mouse = (mx, my, time.monotonic())
+            # Click pressed outside PopupClip's bar -> dismiss immediately!
+            if etype.startswith("mouse:button:1p") and (mx > 0 or my > 0):
+                if not is_point_inside_rects(mx, my, self._recent_own_rects, padding=10):
+                    now = time.monotonic()
+                    if (now - self._last_emitted_at) >= 0.15 and self._pending_payload is None:
+                        self._emit_cleared_now()
         except Exception:
             pass
 
@@ -233,14 +289,16 @@ class SelectionMonitor:
                 d_listener.register("object:text-caret-moved")
                 d_listener.register("object:state-changed:focused")
                 d_listener.register("window:activate")
+                d_listener.register("window:deactivate")
                 self._dismiss_listener = d_listener
             except Exception:
                 self._dismiss_listener = None
 
-            # Optional passive mouse listener (captures real pointer coords when emitted by registryd)
+            # Optional passive mouse listener (captures real pointer coords + outside clicks)
             try:
                 m_listener = Atspi.EventListener.new(self._handle_atspi_mouse_event)
                 m_listener.register("mouse:button:1r")
+                m_listener.register("mouse:button:1p")
                 self._mouse_listener = m_listener
             except Exception:
                 self._mouse_listener = None
@@ -283,9 +341,9 @@ class SelectionMonitor:
     def _handle_atspi_dismiss_event(self, event) -> None:
         if not self._config.get("enabled", True):
             return
-        # Grace window right after a real selection so the selection's own caret/focus doesn't cancel it
+        # Short grace window right after a real selection so the selection's own caret/focus doesn't cancel it
         now = time.monotonic()
-        if (now - self._last_valid_atspi_at) < 0.30 or (now - self._last_emitted_at) < 0.30:
+        if (now - self._last_valid_atspi_at) < 0.22 or (now - self._last_emitted_at) < 0.22:
             return
         if self._pending_payload is not None:
             return
@@ -301,20 +359,20 @@ class SelectionMonitor:
             return
 
         etype = str(getattr(event, "type", "") or "")
-        if etype == "window:activate":
-            self._schedule_cleared(delay_ms=60)
+        if etype.startswith("window:activate") or etype.startswith("window:deactivate"):
+            self._emit_cleared_now()
             return
 
-        if etype == "object:state-changed:focused":
+        if etype.startswith("object:state-changed:focused"):
             if int(getattr(event, "detail1", 0) or 0) == 1:
-                self._schedule_cleared(delay_ms=80)
+                self._emit_cleared_now()
             return
 
-        if etype == "object:text-caret-moved":
+        if etype.startswith("object:text-caret-moved"):
             try:
                 text_iface = source.get_text_iface()
                 if text_iface is not None and text_iface.get_n_selections() == 0:
-                    self._schedule_cleared(delay_ms=80)
+                    self._emit_cleared_now()
             except Exception:
                 pass
 
@@ -351,23 +409,24 @@ class SelectionMonitor:
             n_sel = text_iface.get_n_selections()
             if n_sel <= 0:
                 if self._should_accept_clear(app_name):
-                    self._schedule_cleared(delay_ms=80)
+                    self._emit_cleared_now()
                 return
 
             sel = text_iface.get_selection(0)
             start, end = int(sel.start_offset), int(sel.end_offset)
             if end <= start:
                 if self._should_accept_clear(app_name):
-                    self._schedule_cleared(delay_ms=80)
+                    self._emit_cleared_now()
                 return
 
             selected = text_iface.get_text(start, end) or ""
             if not selected.strip():
                 if self._should_accept_clear(app_name):
-                    self._schedule_cleared(delay_ms=80)
+                    self._emit_cleared_now()
                 return
 
             self._last_valid_atspi_at = time.monotonic()
+            self._active_selection_node = source
             self._cancel_clear_timer()
 
             if self._shell_screen_size is None:
@@ -454,8 +513,18 @@ class SelectionMonitor:
 
         self._clipboard.read_clipboard_async(on_text)
 
+    def _emit_cleared_now(self) -> None:
+        self._cancel_clear_timer()
+        self._stop_active_watch()
+        if self._pending_payload is not None:
+            return
+        self._on_selection_cleared()
+
     def _schedule_cleared(self, *, delay_ms: int = CLEAR_DEBOUNCE_MS) -> None:
         self._cancel_clear_timer()
+        if delay_ms <= 0:
+            self._emit_cleared_now()
+            return
         self._clear_debounce_id = GLib.timeout_add(delay_ms, self._fire_cleared)
 
     def _fire_cleared(self) -> bool:
@@ -598,6 +667,8 @@ class SelectionMonitor:
 
         self._clipboard.record_history(text)
         self._on_selection(text, resolved.x, resolved.top_y, resolved.bottom_y, source_kind)
+        if self._active_selection_node is not None:
+            self._start_active_watch()
 
     def summon_manually(self) -> None:
         """Invokes PopupClip with current PRIMARY selection or CLIPBOARD."""
@@ -635,18 +706,20 @@ class SelectionMonitor:
     def stop(self) -> None:
         self._clear_timers()
         self._cancel_clear_timer()
+        self._stop_active_watch()
         if self._dismiss_listener is not None:
-            for ev in ("object:text-caret-moved", "object:state-changed:focused", "window:activate"):
+            for ev in ("object:text-caret-moved", "object:state-changed:focused", "window:activate", "window:deactivate"):
                 try:
                     self._dismiss_listener.deregister(ev)
                 except Exception:
                     pass
             self._dismiss_listener = None
         if self._mouse_listener is not None:
-            try:
-                self._mouse_listener.deregister("mouse:button:1r")
-            except Exception:
-                pass
+            for ev in ("mouse:button:1r", "mouse:button:1p"):
+                try:
+                    self._mouse_listener.deregister(ev)
+                except Exception:
+                    pass
             self._mouse_listener = None
         if self._atspi_listener is not None:
             try:

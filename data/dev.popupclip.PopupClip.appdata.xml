@@ -19,6 +19,11 @@
   </description>
   <launchable type="desktop-id">popupclip.desktop</launchable>
   <releases>
+    <release version="1.0.3" date="2026-12-26">
+      <description>
+        <p>Cierre instantáneo del popup al desseleccionar texto o hacer clic fuera en Chrome, Electron y Wayland: vigilante activo ligero (90 ms solo mientras la barra está visible), detección de window:deactivate / mouse:button:1p y coincidencia startswith en eventos AT-SPI.</p>
+      </description>
+    </release>
     <release version="1.0.2" date="2026-12-26">
       <description>
         <p>Correcciones de cierre automático del popup: desaparece al instante al desseleccionar texto, hacer clic en otro elemento o cambiar de ventana/pestaña, y corrige el hover congelado por puntero XWayland en FloatingBar.</p>

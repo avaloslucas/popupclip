@@ -2,6 +2,11 @@
 
 Todos los cambios relevantes de **PopupClip** (autor: Avalos Lucas Seraín `<avaloslucas@gmail.com>`) se versionan siguiendo Semantic Versioning (`MAJOR.MINOR.PATCH`).
 
+## [1.0.3] — 2026-12-26
+### Corregido
+- Cierre instantáneo del popup al hacer clic fuera o desseleccionar texto en Chrome/Electron/Wayland mediante un vigilante ligero (`90 ms`, activo únicamente mientras la barra está visible) que detecta al instante cuando `get_n_selections()` cae a `0` o el nodo deja de mostrarse.
+- Cierre inmediato sin retardo en `object:text-selection-changed` vacío, `window:activate`, `window:deactivate`, `object:state-changed:focused`, `object:text-caret-moved` y `mouse:button:1p` fuera de la barra, usando `startswith()` para manejar subtipos/dos puntos de `libatspi`.
+
 ## [1.0.2] — 2026-12-26
 ### Corregido
 - El popup flotante ahora se oculta de inmediato al desseleccionar texto (eliminada comparación rota de identidad de proxies AT-SPI y agregado disparo al vaciarse `PRIMARY`).
