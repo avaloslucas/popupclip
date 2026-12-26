@@ -146,6 +146,15 @@ class TranslatePopover:
     def visible(self) -> bool:
         return self._win.get_visible()
 
+    @property
+    def can_dismiss_on_selection_clear(self) -> bool:
+        return (
+            self._win.get_visible()
+            and not self._pin_btn.get_active()
+            and not self._copying
+            and not self._win.has_toplevel_focus()
+        )
+
     def _compute_next_swap_lang(self, prev: TranslationResult) -> str:
         primary = str(self._config.get("translate_target_lang", "es") or "es").strip().lower()
         secondary = str(self._config.get("translate_secondary_lang", "en") or "en").strip().lower()

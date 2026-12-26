@@ -9,13 +9,14 @@ from pathlib import Path
 from typing import Any, Callable
 
 DEFAULT_CONFIG: dict[str, Any] = {
+    "config_version": 2,
     "enabled": True,
     "trigger_on_primary": True,
     "trigger_on_clipboard": False,
     "show_labels": True,
     "position_mode": "above",  # "above" | "below"
     "debounce_ms": 200,
-    "auto_hide_ms": 8000,
+    "auto_hide_ms": 0,  # 0 = stay visible while text remains selected
     "min_text_length": 1,
     "max_text_length": 4000,
     "trim_whitespace_on_copy": True,
@@ -98,7 +99,18 @@ class ConfigManager:
             if isinstance(raw, dict):
                 merged = copy.deepcopy(DEFAULT_CONFIG)
                 merged.update(raw)
+                migrated = False
+                if int(raw.get("config_version", 1) or 1) < 2:
+                    if int(merged.get("auto_hide_ms", 0) or 0) == 8000:
+                        merged["auto_hide_ms"] = 0
+                    merged["config_version"] = 2
+                    migrated = True
                 self._data = merged
+                if migrated:
+                    try:
+                        self.save()
+                    except Exception:
+                        pass
         except Exception:
             self._data = copy.deepcopy(DEFAULT_CONFIG)
 

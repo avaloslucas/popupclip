@@ -168,6 +168,7 @@ class PopupClipApp:
             self._clipboard,
             on_selection=self._on_selection,
             on_selection_cleared=self._on_selection_cleared,
+            is_bar_hovered=lambda: self._floating_bar.hovered,
         )
 
         self._tray = TrayIndicator(
@@ -495,12 +496,15 @@ class PopupClipApp:
         self._show_bar_for_text(text, x, y, bottom_y)
 
     def _on_selection_cleared(self) -> None:
-        # Always hide on a genuine deselect / click-outside / window-deactivation
-        # (never let a stale XWayland hover flag pin FloatingBar open forever).
+        # Always hide FloatingBar on a genuine deselect / click-outside / window-deactivation.
+        # Also dismiss unfocused, non-pinned popovers if Mutter denied them initial keyboard focus.
+        if self._translate_popover.can_dismiss_on_selection_clear:
+            self._translate_popover.hide()
+        if self._send_to_popover.can_dismiss_on_selection_clear:
+            self._send_to_popover.hide()
         if not self._translate_popover.visible and not self._send_to_popover.visible:
             if self._floating_bar.visible:
                 self._floating_bar.hide()
-                self._monitor.note_popup_hidden()
 
     def _on_select_history_item(self, text: str) -> None:
         x, y, _ = get_pointer_position_and_state()
@@ -525,15 +529,17 @@ class PopupClipApp:
         bar_y: int = ctx["bar_y"]
         event_time: int = int(ctx.get("event_time", 0) or 0)
 
+        # Hide FloatingBar immediately BEFORE executing any action and cancel pending selection timers
+        self._floating_bar.hide()
+        self._monitor.note_action_executed()
+
         if action_id == "search":
             ok = self._actions.search_text(text, event_time=event_time)
-            self._floating_bar.hide()
             if ok:
                 self._floating_bar.show_toast("Buscando en el navegador…", anchor_x, bar_y)
             else:
                 self._floating_bar.show_toast("No se pudo abrir el navegador", anchor_x, bar_y, error=True)
         elif action_id == "copy-plain":
-            self._floating_bar.hide()
             self._actions.copy_plain_text(
                 text,
                 event_time=event_time,
@@ -544,7 +550,6 @@ class PopupClipApp:
             )
         elif action_id == "open-link":
             count = self._actions.open_links(targets, event_time=event_time)
-            self._floating_bar.hide()
             if count > 0:
                 self._floating_bar.show_toast(
                     "Abriendo enlace…" if count == 1 else f"Abriendo {count} enlaces…",
@@ -554,14 +559,10 @@ class PopupClipApp:
             else:
                 self._floating_bar.show_toast("No se pudo abrir el enlace", anchor_x, bar_y, error=True)
         elif action_id == "translate":
-            self._floating_bar.hide()
             self._translate_popover.show_loading(text, anchor_x, anchor_y, event_time=event_time)
             self._run_translation(text)
         elif action_id == "send-to":
-            self._floating_bar.hide()
             self._send_to_popover.show(text, anchor_x, anchor_y, event_time=event_time)
-        else:
-            self._floating_bar.hide()
 
     def _run_translation(self, text: str, explicit_target: str | None = None) -> None:
         self._translator.translate_async(

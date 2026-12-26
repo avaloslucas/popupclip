@@ -50,6 +50,23 @@ _PRUNED_SCAN_ROLES = frozenset(
         Atspi.Role.STATUS_BAR,
         Atspi.Role.SCROLL_BAR,
         Atspi.Role.TOOL_TIP,
+        Atspi.Role.PAGE_TAB_LIST,
+        Atspi.Role.PAGE_TAB,
+        Atspi.Role.PUSH_BUTTON,
+        Atspi.Role.TOGGLE_BUTTON,
+        Atspi.Role.IMAGE,
+        Atspi.Role.ICON,
+        Atspi.Role.SEPARATOR,
+        Atspi.Role.CHECK_BOX,
+        Atspi.Role.RADIO_BUTTON,
+    }
+)
+
+_DOCUMENT_ROLES = frozenset(
+    {
+        Atspi.Role.DOCUMENT_WEB,
+        Atspi.Role.DOCUMENT_TEXT,
+        Atspi.Role.DOCUMENT_FRAME,
     }
 )
 
@@ -90,51 +107,103 @@ def _find_enclosing_frame(node: Any) -> Any | None:
     return None
 
 
-def wake_atspi_frame(frame: Any) -> bool:
-    """Gently wakes Chromium/Electron's lazy AT-SPI renderer tree without enabling ScreenReader/Orca.
-
-    On Linux Wayland when toolkit-accessibility=true and screen-reader-enabled=false,
-    Chrome and Electron register their top-level FRAME with child_count>0 but return
-    None for get_child_at_index(0) until an AT-SPI client queries get_attributes().
-    Returns True if a wakeup call was issued.
-    """
+def _frame_has_active_state(frame: Any) -> bool:
     if frame is None:
         return False
     try:
-        if frame.get_child_count() <= 0:
-            return False
-        if frame.get_child_at_index(0) is not None:
-            return False
-        frame.get_attributes()
         _safe_clear_cache(frame)
-        return True
+        st = frame.get_state_set()
+        return bool(st is not None and st.contains(Atspi.StateType.ACTIVE))
     except Exception:
         return False
+
+
+def wake_atspi_frame(frame: Any) -> bool:
+    """Gently wakes Chromium/Electron's lazy AT-SPI renderer tree without enabling ScreenReader/Orca.
+
+    Queries `get_attributes()` on sleeping top-level frames (`child(0) is None`) AND walks
+    shallow UI containers (depth <= 8, pruning toolbars/tabs/buttons) to wake nested
+    `DOCUMENT_WEB` / `DOCUMENT_FRAME` / `SCROLL_PANE` containers whose children are still asleep.
+    Returns True if any wakeup call was issued.
+    """
+    if frame is None:
+        return False
+    woke = False
+    try:
+        n_ch = int(frame.get_child_count())
+        if n_ch <= 0:
+            return False
+        first = frame.get_child_at_index(0)
+        if first is None:
+            frame.get_attributes()
+            _safe_clear_cache(frame)
+            return True
+
+        # Frame's BrowserRootView is awake, check shallow containers for sleeping nested documents/tabs
+        queue: deque[tuple[Any, int]] = deque([(first, 1)])
+        visited = 0
+        while queue and visited < 45:
+            node, depth = queue.popleft()
+            visited += 1
+            try:
+                role = node.get_role()
+            except Exception:
+                continue
+            if role in _PRUNED_SCAN_ROLES:
+                continue
+            try:
+                cn = int(node.get_child_count())
+            except Exception:
+                continue
+            if role in _DOCUMENT_ROLES or role in (Atspi.Role.SCROLL_PANE, Atspi.Role.EMBEDDED):
+                if cn == 0 or (cn > 0 and node.get_child_at_index(0) is None):
+                    try:
+                        node.get_attributes()
+                        _safe_clear_cache(node)
+                        woke = True
+                    except Exception:
+                        pass
+                    continue
+            if depth >= 8:
+                continue
+            for idx in range(min(cn, 12)):
+                try:
+                    ch = node.get_child_at_index(idx)
+                except Exception:
+                    ch = None
+                if ch is not None:
+                    queue.append((ch, depth + 1))
+    except Exception:
+        return woke
+    return woke
 
 
 def find_selected_text_node_in_frame(
     frame: Any,
     *,
-    max_nodes: int = 180,
-    max_depth: int = 14,
-    budget_sec: float = 0.045,
-) -> tuple[Any | None, int, int, bool]:
+    max_nodes: int = 220,
+    max_depth: int = 16,
+    budget_sec: float = 0.055,
+) -> tuple[Any | None, int, int, bool, bool]:
     """Bounded BFS inside an active FRAME to locate a live text selection (or awake document).
 
-    Returns `(selected_node, start_offset, end_offset, saw_awake_document)`.
+    Returns `(selected_node, start_offset, end_offset, saw_awake_document, scan_complete)`.
+    `scan_complete` is True ONLY when the traversal finished without hitting node/time/depth/child caps.
     """
     if frame is None:
-        return None, 0, 0, False
+        return None, 0, 0, False, False
 
     deadline = time.monotonic() + budget_sec
     queue: deque[tuple[Any, int]] = deque([(frame, 0)])
     visited = 0
     saw_awake_document = False
+    truncated = False
     doc_selection: tuple[Any, int, int] | None = None
     extra_after_doc = 0
 
     while queue and visited < max_nodes:
         if (visited & 7) == 7 and time.monotonic() > deadline:
+            truncated = True
             break
         node, depth = queue.popleft()
         visited += 1
@@ -147,7 +216,7 @@ def find_selected_text_node_in_frame(
         if depth > 0 and role in _PRUNED_SCAN_ROLES:
             continue
 
-        is_doc = role in (Atspi.Role.DOCUMENT_WEB, Atspi.Role.DOCUMENT_TEXT, Atspi.Role.DOCUMENT_FRAME)
+        is_doc = role in _DOCUMENT_ROLES
         if is_doc:
             saw_awake_document = True
 
@@ -159,30 +228,34 @@ def find_selected_text_node_in_frame(
                     sel = ti.get_selection(0)
                     s, e = int(sel.start_offset), int(sel.end_offset)
                     if e > s:
-                        txt = ti.get_text(s, e) or ""
-                        if txt.strip():
+                        txt = ti.get_text(s, e)
+                        if txt is None or str(txt).strip():
                             if is_doc:
                                 if doc_selection is None:
                                     doc_selection = (node, s, e)
                             else:
                                 # Leaf / paragraph / entry selection: best precision
-                                return node, s, e, True
+                                return node, s, e, True, True
             except Exception:
                 pass
 
         if doc_selection is not None:
             extra_after_doc += 1
-            if extra_after_doc >= 28:
-                return doc_selection[0], doc_selection[1], doc_selection[2], True
+            if extra_after_doc >= 32:
+                return doc_selection[0], doc_selection[1], doc_selection[2], True, True
 
         if depth >= max_depth:
+            truncated = True
             continue
 
         try:
             n_ch = int(node.get_child_count())
         except Exception:
             continue
-        limit = min(n_ch, 24)
+        cap = 40 if is_doc else 24
+        if n_ch > cap:
+            truncated = True
+        limit = min(n_ch, cap)
         for idx in range(limit):
             try:
                 child = node.get_child_at_index(idx)
@@ -191,9 +264,12 @@ def find_selected_text_node_in_frame(
             if child is not None:
                 queue.append((child, depth + 1))
 
+    if queue:
+        truncated = True
+
     if doc_selection is not None:
-        return doc_selection[0], doc_selection[1], doc_selection[2], True
-    return None, 0, 0, saw_awake_document
+        return doc_selection[0], doc_selection[1], doc_selection[2], True, True
+    return None, 0, 0, saw_awake_document, (not truncated)
 
 
 def is_accessibility_enabled() -> bool:
@@ -290,11 +366,13 @@ class SelectionMonitor:
         clipboard: ClipboardManager,
         on_selection: Callable[[str, int, int, int, str], None],
         on_selection_cleared: Callable[[], None],
+        is_bar_hovered: Callable[[], bool] | None = None,
     ):
         self._config = config
         self._clipboard = clipboard
         self._on_selection = on_selection
         self._on_selection_cleared = on_selection_cleared
+        self._is_bar_hovered = is_bar_hovered
         self._own_pid = os.getpid()
 
         self._atspi_listener = None
@@ -318,9 +396,11 @@ class SelectionMonitor:
         self._last_emitted_text = ""
         self._last_emitted_at = 0.0
         self._last_valid_atspi_at = 0.0
+        self._action_cooldown_until = 0.0
         self._active_selection_app = ""
         self._active_selection_node = None
         self._active_selection_frame = None
+        self._active_frame_observed_active = False
         self._woke_frames_at: dict[str, float] = {}
         self._last_app_name = ""
         self._last_app_time = 0.0
@@ -330,6 +410,7 @@ class SelectionMonitor:
         self._last_atspi_mouse: tuple[int, int, float] = (0, 0, 0.0)
         self._last_valid_atspi_anchor: tuple[SelectionAnchor, float, str] | None = None
         self._stale_x11_pointer: tuple[int, int] | None = None
+        self._current_own_rect: tuple[int, int, int, int] | None = None
         self._recent_own_rects: list[tuple[int, int, int, int]] = []
 
     @property
@@ -347,22 +428,40 @@ class SelectionMonitor:
         )
 
     def note_own_window_rect(self, x: int, y: int, width: int, height: int) -> None:
-        """Tracks PopupClip's own XWayland window rects so stale pointer inside them never causes climbing."""
+        """Tracks PopupClip's current and recent XWayland window rects."""
         if width > 0 and height > 0:
+            self._current_own_rect = (x, y, width, height)
             self._recent_own_rects = [(x, y, width, height), *self._recent_own_rects[:4]]
 
     def note_popup_hidden(self, rect: tuple[int, int, int, int] | None = None) -> None:
         """Records XWayland pointer & window rect as a PopupClip window hides, and stops active watcher."""
         self._stop_active_watch()
+        self._current_own_rect = None
         if rect is not None:
-            self.note_own_window_rect(*rect)
+            self._recent_own_rects = [rect, *self._recent_own_rects[:4]]
         px, py, _ = get_pointer_position_and_state()
         if px != 0 or py != 0:
             self._stale_x11_pointer = (px, py)
 
+    def note_action_executed(self) -> None:
+        """Cancels any pending selection emission and watchers immediately after a popup action runs."""
+        self._clear_timers()
+        self._cancel_clear_timer()
+        self._stop_active_watch()
+        self._pending_payload = None
+        self._active_selection_node = None
+        self._active_selection_frame = None
+        self._active_frame_observed_active = False
+        self._current_own_rect = None
+        self._action_cooldown_until = time.monotonic() + 0.30
+
+    def _bind_active_frame(self, frame: Any | None) -> None:
+        self._active_selection_frame = frame
+        self._active_frame_observed_active = _frame_has_active_state(frame) if frame is not None else False
+
     def _start_active_watch(self) -> None:
         """Runs a lightweight 80ms poll ONLY while FloatingBar is visible to catch instant deselects
-        and window switches in apps (like Chrome/Electron on Wayland) that don't clear PRIMARY."""
+        and window switches while keeping the bar visible as long as the text remains selected."""
         self._stop_active_watch()
         if self._active_selection_node is None and self._active_selection_frame is None:
             return
@@ -374,32 +473,37 @@ class SelectionMonitor:
             GLib.source_remove(self._active_watch_id)
             self._active_watch_id = 0
 
-    def _check_active_node_still_selected(self) -> bool:
-        """Returns True if the tracked AT-SPI node still has a live, visible text selection."""
+    def _read_active_node_selection_text(self) -> str | None:
+        """Returns the current selected text from `_active_selection_node`, or None if deselected/invalid."""
         node = self._active_selection_node
         if node is None:
-            return True
+            return None
         try:
             _safe_clear_cache(node)
             states = node.get_state_set()
-            if states is not None:
-                if states.contains(Atspi.StateType.DEFUNCT) or not states.contains(Atspi.StateType.SHOWING):
-                    return False
+            if states is not None and states.contains(Atspi.StateType.DEFUNCT):
+                return None
             text_iface = node.get_text_iface()
             if text_iface is None:
-                return False
+                return None
             if text_iface.get_n_selections() <= 0:
-                return False
+                return None
             sel = text_iface.get_selection(0)
             s, e = int(sel.start_offset), int(sel.end_offset)
             if e <= s:
-                return False
+                return None
             txt = text_iface.get_text(s, e)
             if txt is not None and not str(txt).strip():
-                return False
-            return True
+                return None
+            return str(txt) if txt is not None else "\ufffc"
         except Exception:
-            return False
+            return None
+
+    def _check_active_node_still_selected(self) -> bool:
+        """Returns True if the tracked AT-SPI node still has a live text selection."""
+        if self._active_selection_node is None:
+            return True
+        return self._read_active_node_selection_text() is not None
 
     def _check_active_frame_still_active(self) -> bool:
         """Returns True if the tracked source window frame is still visible and active."""
@@ -413,7 +517,7 @@ class SelectionMonitor:
                 return True
             if states.contains(Atspi.StateType.DEFUNCT) or not states.contains(Atspi.StateType.SHOWING):
                 return False
-            if not states.contains(Atspi.StateType.ACTIVE):
+            if self._active_frame_observed_active and not states.contains(Atspi.StateType.ACTIVE):
                 return False
             return True
         except Exception:
@@ -427,33 +531,45 @@ class SelectionMonitor:
         if not self._check_active_frame_still_active():
             self._active_watch_id = 0
             self._active_selection_node = None
-            self._active_selection_frame = None
+            self._bind_active_frame(None)
             self._emit_cleared_now()
             return GLib.SOURCE_REMOVE
 
         if self._active_selection_node is not None:
             if not self._check_active_node_still_selected():
+                # Before dismissing, check if Chrome/SPA re-rendered or moved selection to another node
+                # inside the STILL-ACTIVE frame so we never dismiss prematurely while text stays selected.
+                if self._active_selection_frame is not None:
+                    rebound, _s, _e, _saw_doc, _done = find_selected_text_node_in_frame(
+                        self._active_selection_frame,
+                        max_nodes=120,
+                        budget_sec=0.030,
+                    )
+                    if rebound is not None:
+                        self._active_selection_node = rebound
+                        return GLib.SOURCE_CONTINUE
+
                 self._active_watch_id = 0
                 self._active_selection_node = None
-                self._active_selection_frame = None
+                self._bind_active_frame(None)
                 self._emit_cleared_now()
                 return GLib.SOURCE_REMOVE
             return GLib.SOURCE_CONTINUE
 
-        # Late-wakeup discovery: if Chrome/Electron just woke up after wake_atspi_frame(),
-        # bind the live selected text node (or dismiss immediately if awake document has 0 selections).
-        if self._active_selection_frame is not None and self._active_watch_ticks in (2, 4):
+        # Late-wakeup discovery with backoff: if Chrome/Electron just woke up after wake_atspi_frame(),
+        # bind the live selected text node. ONLY dismiss on 0 selections if the scan completed without truncation!
+        if self._active_selection_frame is not None and self._active_watch_ticks in (2, 5, 10, 20):
             _safe_clear_cache(self._active_selection_frame)
-            found_node, _s, _e, saw_doc = find_selected_text_node_in_frame(
+            found_node, _s, _e, saw_doc, scan_complete = find_selected_text_node_in_frame(
                 self._active_selection_frame,
-                max_nodes=140,
-                budget_sec=0.035,
+                max_nodes=200,
+                budget_sec=0.045,
             )
             if found_node is not None:
                 self._active_selection_node = found_node
-            elif saw_doc:
+            elif saw_doc and scan_complete:
                 self._active_watch_id = 0
-                self._active_selection_frame = None
+                self._bind_active_frame(None)
                 self._emit_cleared_now()
                 return GLib.SOURCE_REMOVE
 
@@ -536,7 +652,7 @@ class SelectionMonitor:
                         if self._is_excluded(aname):
                             return None, None, None, aname
                         self._wake_frame_throttled(fr, f"{pid}:{j}")
-                        sel_node, s, e, _saw_doc = find_selected_text_node_in_frame(fr)
+                        sel_node, s, e, _saw_doc, _done = find_selected_text_node_in_frame(fr)
                         anchor = None
                         if allow_anchor and sel_node is not None:
                             ti = sel_node.get_text_iface()
@@ -557,6 +673,20 @@ class SelectionMonitor:
             pass
         return None, None, None, ""
 
+    def _is_point_on_current_bar(self, mx: int, my: int) -> bool:
+        if self._is_bar_hovered and self._is_bar_hovered():
+            return True
+        if self._current_own_rect is None:
+            return False
+        rects = [self._current_own_rect]
+        if is_point_inside_rects(mx, my, rects, padding=14):
+            return True
+        # Also test common HiDPI / fractional scaling mappings so clicks on buttons never self-dismiss
+        for factor in (1.25, 1.5, 2.0, 0.8, 0.5):
+            if is_point_inside_rects(int(round(mx * factor)), int(round(my * factor)), rects, padding=14):
+                return True
+        return False
+
     def _handle_atspi_mouse_event(self, event) -> None:
         try:
             etype = str(getattr(event, "type", "") or "")
@@ -564,11 +694,11 @@ class SelectionMonitor:
             my = int(getattr(event, "detail2", 0))
             if mx > 0 or my > 0:
                 self._last_atspi_mouse = (mx, my, time.monotonic())
-            # Click pressed outside PopupClip's bar -> dismiss immediately!
+            # Click pressed outside PopupClip's currently visible bar -> dismiss immediately!
             if etype.startswith("mouse:button:1p") and (mx > 0 or my > 0):
-                if not is_point_inside_rects(mx, my, self._recent_own_rects, padding=10):
+                if not self._is_point_on_current_bar(mx, my):
                     now = time.monotonic()
-                    if (now - self._last_emitted_at) >= 0.15 and self._pending_payload is None:
+                    if (now - self._last_emitted_at) >= DISMISS_GRACE_SEC and self._pending_payload is None:
                         self._emit_cleared_now()
         except Exception:
             pass
@@ -688,20 +818,50 @@ class SelectionMonitor:
         if self._pending_payload is not None:
             return
 
+        # Ignore background system noise (notifications, OSD, ibus) unless our active frame actually lost focus
+        if aname.lower() in _SKIP_WAKEUP_APPS:
+            if self._active_selection_frame is not None and not self._check_active_frame_still_active():
+                self._emit_cleared_now()
+            return
+
         if (
             etype.startswith("window:activate")
             or etype.startswith("window:deactivate")
             or etype.startswith("object:state-changed:active")
         ):
-            self._emit_cleared_now()
+            # If we track the source frame and it is STILL active (e.g. redundant activate on same window
+            # or background dialog), do NOT hide while the user's text is still selected!
+            if self._active_selection_frame is not None:
+                if self._check_active_frame_still_active():
+                    return
+                self._emit_cleared_now()
+                return
+            # No tracked frame: dismiss on deactivate of active app or activation of another app
+            if etype.startswith("window:deactivate") or (etype.startswith("object:state-changed:active") and detail1 == 0):
+                if not self._active_selection_app or not aname or aname.lower() == self._active_selection_app.lower():
+                    self._emit_cleared_now()
+            else:
+                if not self._active_selection_app or not aname or aname.lower() != self._active_selection_app.lower():
+                    self._emit_cleared_now()
             return
 
         if etype.startswith("object:state-changed:focused"):
-            if detail1 == 1:
-                self._emit_cleared_now()
+            if detail1 != 1:
+                return
+            # Ignore focus noise from unrelated apps (e.g. background chat/notification)
+            if self._active_selection_app and aname and aname.lower() != self._active_selection_app.lower():
+                return
+            # If the tracked text node STILL has a live selection, stay visible!
+            if self._active_selection_node is not None and self._check_active_node_still_selected():
+                return
+            self._emit_cleared_now()
             return
 
         if etype.startswith("object:text-caret-moved"):
+            if self._active_selection_app and aname and aname.lower() != self._active_selection_app.lower():
+                return
+            if self._active_selection_node is not None and self._check_active_node_still_selected():
+                return
             try:
                 text_iface = source.get_text_iface()
                 if text_iface is not None and text_iface.get_n_selections() == 0:
@@ -741,27 +901,19 @@ class SelectionMonitor:
                 return
             n_sel = text_iface.get_n_selections()
             if n_sel <= 0:
-                if self._should_accept_clear(app_name):
-                    self._emit_cleared_now()
+                self._handle_atspi_empty_selection(app_name)
                 return
 
             sel = text_iface.get_selection(0)
             start, end = int(sel.start_offset), int(sel.end_offset)
             if end <= start:
-                if self._should_accept_clear(app_name):
-                    self._emit_cleared_now()
+                self._handle_atspi_empty_selection(app_name)
                 return
 
             selected = text_iface.get_text(start, end) or ""
             if not selected.strip():
-                if self._should_accept_clear(app_name):
-                    self._emit_cleared_now()
+                self._handle_atspi_empty_selection(app_name)
                 return
-
-            self._last_valid_atspi_at = time.monotonic()
-            self._active_selection_node = source
-            self._active_selection_frame = _find_enclosing_frame(source)
-            self._cancel_clear_timer()
 
             if self._shell_screen_size is None:
                 self._shell_screen_size = query_gnome_shell_screen_size()
@@ -773,8 +925,15 @@ class SelectionMonitor:
                 end,
                 shell_screen_size=self._shell_screen_size,
             )
-            if anchor is not None:
-                self._last_valid_atspi_anchor = (anchor, time.monotonic(), app_name)
+
+            def commit_valid_atspi(chosen_text: str) -> None:
+                self._last_valid_atspi_at = time.monotonic()
+                self._active_selection_node = source
+                self._bind_active_frame(_find_enclosing_frame(source))
+                self._cancel_clear_timer()
+                if anchor is not None:
+                    self._last_valid_atspi_anchor = (anchor, time.monotonic(), app_name)
+                self._schedule_emit(chosen_text, anchor, "atspi", app_name)
 
             # In Firefox/Chrome/LibreOffice rich text, AT-SPI may emit U+FFFC for embedded objects.
             # Try PRIMARY selection with a short timeout guard so a stalled X11 request never drops the event!
@@ -787,7 +946,7 @@ class SelectionMonitor:
                         return
                     resolved["done"] = True
                     if chosen_text:
-                        self._schedule_emit(chosen_text, anchor, "atspi", app_name)
+                        commit_valid_atspi(chosen_text)
 
                 def on_timeout() -> bool:
                     finish_ufffc(fallback_clean)
@@ -807,22 +966,47 @@ class SelectionMonitor:
                 self._clipboard.read_primary_async(on_primary_text)
                 return
 
-            self._schedule_emit(selected, anchor, "atspi", app_name)
+            commit_valid_atspi(selected)
         except Exception as exc:
             self._log_atspi_error(exc)
             return
 
+    def _handle_atspi_empty_selection(self, app_name: str) -> None:
+        """Handles an AT-SPI 0-selection event without letting unrelated nodes kill a live selection."""
+        # Fast deselect during the 200ms debounce window: cancel pending emission if tracked node cleared!
+        if self._pending_payload is not None:
+            if self._active_selection_node is not None and not self._check_active_node_still_selected():
+                self._pending_payload = None
+                self._clear_timers()
+                self._active_selection_node = None
+                self._bind_active_frame(None)
+                self._emit_cleared_now()
+            return
+        if not self._should_accept_clear(app_name):
+            return
+        # If the actually-tracked node STILL has a live selection, ignore clear from another widget/paragraph!
+        if self._active_selection_node is not None and self._check_active_node_still_selected():
+            return
+        self._emit_cleared_now()
+
     def _on_primary_owner_change(self, _clipboard, _event) -> None:
         if not self._config.get("enabled", True) or not self._config.get("trigger_on_primary", True):
             return
-        if self._clipboard.has_active_toplevel_focus() or self._is_recent_excluded_app():
+        if self._clipboard.has_active_toplevel_focus():
             return
 
         def on_text(text: str) -> None:
             if not text or not text.strip():
-                # Selection was cleared in GTK/XWayland/Wayland app -> dismiss immediately
-                if self._pending_payload is None and (time.monotonic() - self._last_valid_atspi_at) > DISMISS_GRACE_SEC:
-                    self._emit_cleared_now()
+                # Selection was cleared in GTK/XWayland/Wayland app -> cancel pending primary or dismiss immediately
+                if self._pending_payload is not None:
+                    if self._pending_payload[2] == "primary":
+                        self._pending_payload = None
+                        self._clear_timers()
+                        self._emit_cleared_now()
+                    return
+                if (time.monotonic() - self._last_valid_atspi_at) > DISMISS_GRACE_SEC:
+                    if self._active_selection_node is None or not self._check_active_node_still_selected():
+                        self._emit_cleared_now()
                 return
             if self._clipboard.has_active_toplevel_focus() or self._is_recent_excluded_app():
                 return
@@ -880,10 +1064,12 @@ class SelectionMonitor:
         source_kind: str,
         app_name: str,
     ) -> None:
+        if time.monotonic() < self._action_cooldown_until:
+            return
         self._cancel_clear_timer()
 
         # Preserve AT-SPI's calibrated anchor when PRIMARY arrives for a multi-node selection
-        # (in Chrome/Firefox, AT-SPI reports per-node text while PRIMARY has all selected paragraphs!)
+        # ONLY if the AT-SPI node is still selected (prevents reusing Selection A's anchor for Selection B!)
         if source_kind == "primary" and anchor is None:
             if self._pending_payload is not None:
                 _prev_text, prev_anchor, prev_kind, prev_app = self._pending_payload
@@ -892,9 +1078,10 @@ class SelectionMonitor:
                     app_name = prev_app or app_name
             if anchor is None and self._last_valid_atspi_anchor is not None:
                 saved_anchor, saved_at, saved_app = self._last_valid_atspi_anchor
-                if (time.monotonic() - saved_at) <= 1.2:
-                    anchor = saved_anchor
-                    app_name = saved_app or app_name
+                if (time.monotonic() - saved_at) <= 1.2 and self._active_selection_node is not None:
+                    if self._check_active_node_still_selected():
+                        anchor = saved_anchor
+                        app_name = saved_app or app_name
 
         self._pending_payload = (text, anchor, source_kind, app_name)
         self._clear_timers()
@@ -985,26 +1172,39 @@ class SelectionMonitor:
             return
 
         now = time.monotonic()
+        if not force and now < self._action_cooldown_until:
+            return
         if not force and trimmed == self._last_emitted_text and (now - self._last_emitted_at) < 0.65:
             return
 
-        self._last_emitted_text = trimmed
-        self._last_emitted_at = now
+        # Verify whether our tracked AT-SPI node genuinely belongs to THIS selection
+        has_fresh_atspi = False
+        if source_kind == "atspi":
+            if self._active_selection_node is not None and not self._check_active_node_still_selected():
+                # User already deselected during the 200ms debounce window -> do NOT show stale popup!
+                self._active_selection_node = None
+                self._bind_active_frame(None)
+                return
+            has_fresh_atspi = True
+        elif self._active_selection_node is not None and (now - self._last_valid_atspi_at) <= 1.2:
+            live_txt = self._read_active_node_selection_text()
+            if live_txt is not None:
+                clean_live = live_txt.replace("\ufffc", "").strip().lower()
+                clean_prim = trimmed.lower()
+                if not clean_live or clean_live[:14] in clean_prim or clean_prim[:14] in clean_live:
+                    has_fresh_atspi = True
 
-        has_fresh_atspi = (
-            source_kind == "atspi"
-            or (self._active_selection_node is not None and (now - self._last_valid_atspi_at) <= 1.2)
-        )
         if not has_fresh_atspi:
             self._active_selection_node = None
-            self._active_selection_frame = None
+            self._bind_active_frame(None)
+            self._last_valid_atspi_anchor = None
             disc_frame, disc_node, disc_anchor, disc_app = self._discover_active_frame_and_selection(
                 allow_anchor=(anchor is None)
             )
             if disc_app and self._is_excluded(disc_app):
                 return
             if disc_frame is not None:
-                self._active_selection_frame = disc_frame
+                self._bind_active_frame(disc_frame)
             if disc_node is not None:
                 self._active_selection_node = disc_node
                 self._last_valid_atspi_at = now
@@ -1013,6 +1213,8 @@ class SelectionMonitor:
             if not app_name and disc_app:
                 app_name = disc_app
 
+        self._last_emitted_text = trimmed
+        self._last_emitted_at = now
         if app_name:
             self._active_selection_app = app_name
 
@@ -1044,6 +1246,14 @@ class SelectionMonitor:
 
     def _emit_manual(self, text: str, source_kind: str) -> None:
         self._cancel_clear_timer()
+        now = time.monotonic()
+        self._last_emitted_at = now
+        self._last_emitted_text = text.strip()
+        disc_frame, disc_node, _disc_anchor, disc_app = self._discover_active_frame_and_selection(allow_anchor=False)
+        self._bind_active_frame(disc_frame)
+        self._active_selection_node = disc_node
+        if disc_app:
+            self._active_selection_app = disc_app
         ptr_x, ptr_y, _ = get_pointer_position_and_state()
         if ptr_x == 0 and ptr_y == 0:
             x, y = _primary_monitor_fallback_anchor()
@@ -1051,6 +1261,8 @@ class SelectionMonitor:
             x, y = ptr_x, ptr_y
         self._clipboard.record_history(text)
         self._on_selection(text, x, y, y, source_kind)
+        if self._active_selection_node is not None or self._active_selection_frame is not None:
+            self._start_active_watch()
 
     def _clear_timers(self) -> None:
         if self._debounce_id:

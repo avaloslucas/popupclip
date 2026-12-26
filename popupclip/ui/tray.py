@@ -148,23 +148,23 @@ class TrayIndicator:
         # Accessibility helper / browser restart reminder
         if not is_accessibility_enabled():
             self._menu.append(Gtk.SeparatorMenuItem())
-            a11y_item = Gtk.MenuItem(label="⚠ Activar accesibilidad GNOME (Chrome / Wayland)")
+            a11y_item = Gtk.MenuItem(label="⚠ Activar detección en navegadores")
             a11y_item.connect("activate", self._handle_enable_a11y)
             self._menu.append(a11y_item)
         elif self._a11y_just_enabled:
-            note = Gtk.MenuItem(label="ℹ Accesibilidad recién activada: reinicia Chrome/Firefox una vez")
+            note = Gtk.MenuItem(label="ℹ Reinicia Chrome/Firefox una vez para detectar selecciones")
             note.set_sensitive(False)
             self._menu.append(note)
 
         self._menu.append(Gtk.SeparatorMenuItem())
 
         # Trigger toggles
-        primary_item = Gtk.CheckMenuItem(label="Al seleccionar texto (Wayland / XWayland)")
+        primary_item = Gtk.CheckMenuItem(label="Mostrar al seleccionar texto")
         primary_item.set_active(trig_primary)
         primary_item.connect("toggled", lambda w: self._config.set("trigger_on_primary", w.get_active()))
         self._menu.append(primary_item)
 
-        clip_item = Gtk.CheckMenuItem(label="Al copiar (Ctrl+C / Portapapeles)")
+        clip_item = Gtk.CheckMenuItem(label="Mostrar al copiar (Ctrl+C)")
         clip_item.set_active(trig_clip)
         clip_item.connect("toggled", lambda w: self._config.set("trigger_on_clipboard", w.get_active()))
         self._menu.append(clip_item)
@@ -232,14 +232,14 @@ class TrayIndicator:
 
         installed = bool(self._get_is_installed())
         install_item = Gtk.MenuItem(
-            label="Desinstalar del sistema (appimage-setup)…" if installed else "Instalar en el sistema (appimage-setup)…"
+            label="Desinstalar del sistema…" if installed else "Instalar en el sistema…"
         )
         install_item.connect("activate", lambda _w: self._on_toggle_install())
         self._menu.append(install_item)
 
         self._menu.append(Gtk.SeparatorMenuItem())
 
-        prefs_item = Gtk.MenuItem(label="Preferencias…")
+        prefs_item = Gtk.MenuItem(label="Ajustes…")
         prefs_item.connect("activate", lambda _w: self._on_open_prefs())
         self._menu.append(prefs_item)
 

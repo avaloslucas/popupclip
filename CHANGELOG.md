@@ -2,6 +2,13 @@
 
 Todos los cambios relevantes de **PopupClip** (autor: Avalos Lucas Seraín `<avaloslucas@gmail.com>`) se versionan siguiendo Semantic Versioning (`MAJOR.MINOR.PATCH`).
 
+## [1.0.5] — 2026-12-26
+### Corregido
+- **Permanece visible mientras el texto esté seleccionado**: `auto_hide_ms` ahora es `0` por defecto (con migración automática de configuraciones previas `8000` → `0`); se eliminaron cierres prematuros por escaneos BFS truncados (`scan_complete`), eventos `focused`/`caret`/`activate` de otros nodos o apps mientras la selección sigue activa, scroll fuera del viewport (`SHOWING`) y re-renderizado DOM (re-vinculación automática dentro del frame activo).
+- **Desaparece al instante al actuar, desseleccionar o hacer clic afuera**: `FloatingBar.hide()` y `note_action_executed()` corren antes de lanzar cualquier acción (cancelando temporizadores pendientes con enfriamiento breve); `wake_atspi_frame()` ahora despierta también pestañas `DOCUMENT_WEB` anidadas dentro de Chrome/Electron, poda pestañas/botones en BFS, protege contra clics sobre la barra en escalado fraccional y cierra popovers sin foco al desseleccionar.
+### Mejorado
+- **Ajustes simplificados al estilo GNOME**: ventana rediseñada de 5 pestañas sobrecargadas a 3 pestañas limpias (`General`, `Acciones`, `Sistema`) en una `HeaderBar` con tarjetas agrupadas, lenguaje claro sin jerga técnica, banner contextual de accesibilidad solo cuando hace falta y secciones `Opciones avanzadas` plegadas por defecto.
+
 ## [1.0.4] — 2026-12-26
 ### Corregido
 - **Activación automática del árbol AT-SPI de Chrome y Electron en Wayland**: despierta suavemente los frames con carga perezosa (`get_attributes()` + `clear_cache()`) sin activar `screen-reader-enabled` ni Orca, haciendo que Chrome y Electron emitan eventos reales de selección/deselección y coordenadas precisas.

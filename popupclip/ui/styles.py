@@ -246,6 +246,19 @@ POPUPCLIP_CSS = b"""
     border-color: rgba(246, 97, 81, 0.72);
     color: #ffd7d3;
 }
+
+.popupclip-prefs-card {
+    background-color: @theme_base_color;
+    border: 1px solid @borders;
+    border-radius: 10px;
+}
+
+.popupclip-prefs-banner {
+    background-color: rgba(245, 194, 17, 0.16);
+    border: 1px solid rgba(245, 194, 17, 0.55);
+    border-radius: 10px;
+    padding: 8px 12px;
+}
 """
 
 _CSS_INSTALLED = False

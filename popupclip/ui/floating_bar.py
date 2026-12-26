@@ -148,6 +148,11 @@ class FloatingBar:
         bottom_y: int | None = None,
     ) -> None:
         self._cancel_auto_hide()
+        if self._toast_hide_id:
+            GLib.source_remove(self._toast_hide_id)
+            self._toast_hide_id = 0
+        if self._toast_win.get_visible():
+            self._toast_win.hide()
         self._hovered = False
         self._current_text = text
         self._current_targets = targets
@@ -275,6 +280,11 @@ class FloatingBar:
     def hide(self) -> None:
         was_visible = self._win.get_visible()
         self._cancel_auto_hide()
+        if self._toast_hide_id:
+            GLib.source_remove(self._toast_hide_id)
+            self._toast_hide_id = 0
+        if self._toast_win.get_visible():
+            self._toast_win.hide()
         self._hovered = False
         self._win.hide()
         display = Gdk.Display.get_default()
@@ -285,7 +295,7 @@ class FloatingBar:
 
     def _schedule_auto_hide(self) -> None:
         self._cancel_auto_hide()
-        ms = int(self._config.get("auto_hide_ms", 8000))
+        ms = int(self._config.get("auto_hide_ms", 0) or 0)
         if ms <= 0:
             return
         self._auto_hide_id = GLib.timeout_add(ms, self._on_auto_hide)

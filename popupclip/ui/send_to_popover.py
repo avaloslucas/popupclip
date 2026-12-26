@@ -143,6 +143,14 @@ class SendToPopover:
     def visible(self) -> bool:
         return self._win.get_visible()
 
+    @property
+    def can_dismiss_on_selection_clear(self) -> bool:
+        return (
+            self._win.get_visible()
+            and not self._activating
+            and not self._win.has_toplevel_focus()
+        )
+
     def _current_mode(self) -> str:
         return str(self._config.get("send_to_mode", "append") or "append")
 

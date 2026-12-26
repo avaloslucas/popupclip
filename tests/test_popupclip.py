@@ -381,11 +381,11 @@ class TestConfigAndSecurity(unittest.TestCase):
                     return False
 
             class FakeEvent:
-                def __init__(self, etype, *, detail1=0, pid=999999):
+                def __init__(self, etype, *, detail1=0, pid=999999, app_name="google-chrome"):
                     self.type = etype
                     self.detail1 = detail1
                     self.source = self
-                    self._app = FakeApp(pid)
+                    self._app = FakeApp(pid, app_name)
                     self._text = FakeText(0)
                     self._states = FakeStateSet()
 
@@ -404,15 +404,15 @@ class TestConfigAndSecurity(unittest.TestCase):
             mon._last_valid_atspi_at = time.monotonic() - 1.0
             mon._last_emitted_at = time.monotonic() - 1.0
 
-            mon._handle_atspi_dismiss_event(FakeEvent("window:activate:"))
-            mon._handle_atspi_dismiss_event(FakeEvent("window:deactivate:"))
-            mon._handle_atspi_dismiss_event(FakeEvent("object:state-changed:active", detail1=0))
-            mon._handle_atspi_dismiss_event(FakeEvent("object:state-changed:focused", detail1=1))
-            mon._handle_atspi_dismiss_event(FakeEvent("object:text-caret-moved"))
+            mon._handle_atspi_dismiss_event(FakeEvent("window:activate:", app_name="firefox"))
+            mon._handle_atspi_dismiss_event(FakeEvent("window:deactivate:", app_name="google-chrome"))
+            mon._handle_atspi_dismiss_event(FakeEvent("object:state-changed:active", detail1=0, app_name="google-chrome"))
+            mon._handle_atspi_dismiss_event(FakeEvent("object:state-changed:focused", detail1=1, app_name="google-chrome"))
+            mon._handle_atspi_dismiss_event(FakeEvent("object:text-caret-moved", app_name="google-chrome"))
             self.assertEqual(len(cleared_count), 5)
 
             # Own PID events must NOT trigger dismiss
-            mon._handle_atspi_dismiss_event(FakeEvent("window:activate:", pid=os.getpid()))
+            mon._handle_atspi_dismiss_event(FakeEvent("window:activate:", pid=os.getpid(), app_name="popupclip"))
             self.assertEqual(len(cleared_count), 5)
 
             # 3) Active watcher detects Chrome click-to-deselect (n_sel drops 1 -> 0 without event)
@@ -430,13 +430,59 @@ class TestConfigAndSecurity(unittest.TestCase):
             # 4) Active frame watcher dismisses immediately when source window loses ACTIVE state
             live_frame = FakeEvent("dummy-frame")
             live_frame._states = FakeStateSet(showing=True, defunct=False, active=True)
-            mon._active_selection_frame = live_frame
+            mon._bind_active_frame(live_frame)
             self.assertTrue(mon._check_active_frame_still_active())
             live_frame._states.active = False
             self.assertFalse(mon._check_active_frame_still_active())
             mon._poll_active_selection()
             self.assertEqual(len(cleared_count), 7)
             self.assertIsNone(mon._active_selection_frame)
+
+            # 5) Popup MUST STAY VISIBLE while tracked node still has live selection despite
+            # spurious focused/caret/empty-other-node/redundant-activate events (QA A2, A4, A5)
+            sticky_node = FakeEvent("sticky")
+            sticky_node._text = FakeText(1, "texto aun seleccionado")
+            sticky_node._states = FakeStateSet(showing=False, defunct=False)  # scrolled off-viewport
+            sticky_frame = FakeEvent("sticky-frame")
+            sticky_frame._states = FakeStateSet(showing=True, defunct=False, active=True)
+            mon._active_selection_app = "Google Chrome"
+            mon._active_selection_node = sticky_node
+            mon._bind_active_frame(sticky_frame)
+            before = len(cleared_count)
+
+            self.assertTrue(mon._check_active_node_still_selected())
+            mon._handle_atspi_dismiss_event(FakeEvent("object:state-changed:focused", detail1=1))
+            mon._handle_atspi_dismiss_event(FakeEvent("object:text-caret-moved"))
+            mon._handle_atspi_dismiss_event(FakeEvent("window:activate:"))
+            mon._handle_atspi_empty_selection("Google Chrome")
+            self.assertEqual(len(cleared_count), before, "Must NOT hide while text is still selected!")
+
+            # Now deselect -> must dismiss immediately
+            sticky_node._text = FakeText(0)
+            mon._handle_atspi_empty_selection("Google Chrome")
+            self.assertEqual(len(cleared_count), before + 1)
+
+            # 6) Action execution cancels pending selection & enforces brief cooldown (QA B2)
+            mon._pending_payload = ("texto", None, "primary", "Google Chrome")
+            mon.note_action_executed()
+            self.assertIsNone(mon._pending_payload)
+            mon._schedule_emit("texto", None, "primary", "Google Chrome")
+            self.assertIsNone(mon._pending_payload)
+
+    def test_legacy_auto_hide_migration_stays_visible_while_selected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            # Legacy v1 config with old default 8000ms -> migrates to 0 (stay visible while selected)
+            cfg_path.write_text(json.dumps({"auto_hide_ms": 8000, "enabled": True}), encoding="utf-8")
+            cfg = ConfigManager(cfg_path)
+            self.assertEqual(cfg.get("auto_hide_ms"), 0)
+            self.assertEqual(cfg.get("config_version"), 2)
+
+            # Custom non-default timeout is preserved
+            cfg_custom_path = Path(tmp) / "custom.json"
+            cfg_custom_path.write_text(json.dumps({"auto_hide_ms": 15000}), encoding="utf-8")
+            cfg_custom = ConfigManager(cfg_custom_path)
+            self.assertEqual(cfg_custom.get("auto_hide_ms"), 15000)
 
     def test_atspi_lazy_frame_wakeup_and_bfs_selection_discovery(self):
         import gi
@@ -503,23 +549,40 @@ class TestConfigAndSecurity(unittest.TestCase):
         # Second call sees awake child -> no-op
         self.assertFalse(wake_atspi_frame(sleeping_frame))
 
-        # BFS skips huge toolbar and finds leaf selected paragraph inside DOCUMENT_WEB
+        # Nested sleeping DOCUMENT_WEB inside an already-awake BrowserRootView panel also wakes up (QA B1)
+        sleeping_doc = FakeNode(Atspi.Role.DOCUMENT_WEB, children=[FakeNode(Atspi.Role.PARAGRAPH)], lazy_sleep=True)
+        chrome_frame = FakeNode(Atspi.Role.FRAME, children=[FakeNode(Atspi.Role.PANEL, children=[sleeping_doc])])
+        self.assertTrue(wake_atspi_frame(chrome_frame))
+        self.assertTrue(sleeping_doc.attrs_called)
+
+        # BFS skips huge toolbar and tabs and finds leaf selected paragraph inside DOCUMENT_WEB
         toolbar = FakeNode(Atspi.Role.TOOL_BAR, children=[FakeNode(Atspi.Role.PUSH_BUTTON) for _ in range(50)])
+        tabs = FakeNode(Atspi.Role.PAGE_TAB_LIST, children=[FakeNode(Atspi.Role.PAGE_TAB) for _ in range(30)])
         para = FakeNode(Atspi.Role.PARAGRAPH, text=FakeText("Texto seleccionado en Chrome", selected=True))
         doc = FakeNode(Atspi.Role.DOCUMENT_WEB, children=[para], text=FakeText("\ufffc", selected=True))
-        root = FakeNode(Atspi.Role.FRAME, children=[toolbar, FakeNode(Atspi.Role.PANEL, children=[doc])])
+        root = FakeNode(Atspi.Role.FRAME, children=[toolbar, tabs, FakeNode(Atspi.Role.PANEL, children=[doc])])
 
-        node, s, e, saw_doc = find_selected_text_node_in_frame(root)
+        node, s, e, saw_doc, scan_complete = find_selected_text_node_in_frame(root)
         self.assertIs(node, para)
         self.assertEqual((s, e), (0, len("Texto seleccionado en Chrome")))
         self.assertTrue(saw_doc)
+        self.assertTrue(scan_complete)
 
-        # Deselected awake document returns (None, 0, 0, True)
+        # Deselected awake document returns (None, 0, 0, True, True)
         para._text._selected = False
         doc._text._selected = False
-        node2, _s2, _e2, saw_doc2 = find_selected_text_node_in_frame(root)
+        node2, _s2, _e2, saw_doc2, scan_complete2 = find_selected_text_node_in_frame(root)
         self.assertIsNone(node2)
         self.assertTrue(saw_doc2)
+        self.assertTrue(scan_complete2)
+
+        # Truncated scan reports scan_complete=False so poll never falsely dismisses (QA A3)
+        big_doc = FakeNode(Atspi.Role.DOCUMENT_WEB, children=[FakeNode(Atspi.Role.PARAGRAPH) for _ in range(60)])
+        big_root = FakeNode(Atspi.Role.FRAME, children=[FakeNode(Atspi.Role.PANEL, children=[big_doc])])
+        node3, _s3, _e3, saw_doc3, scan_complete3 = find_selected_text_node_in_frame(big_root, max_nodes=10)
+        self.assertIsNone(node3)
+        self.assertTrue(saw_doc3)
+        self.assertFalse(scan_complete3)
 
 
 class TestSequentialSendToAndUX(unittest.TestCase):
