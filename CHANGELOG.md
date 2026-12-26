@@ -2,6 +2,12 @@
 
 Todos los cambios relevantes de **PopupClip** (autor: Avalos Lucas Seraín `<avaloslucas@gmail.com>`) se versionan siguiendo Semantic Versioning (`MAJOR.MINOR.PATCH`).
 
+## [1.0.4] — 2026-12-26
+### Corregido
+- **Activación automática del árbol AT-SPI de Chrome y Electron en Wayland**: despierta suavemente los frames con carga perezosa (`get_attributes()` + `clear_cache()`) sin activar `screen-reader-enabled` ni Orca, haciendo que Chrome y Electron emitan eventos reales de selección/deselección y coordenadas precisas.
+- **Descubrimiento BFS del nodo y ventana activa en selecciones `PRIMARY`**: cuando una selección llega solo por `PRIMARY`, identifica el frame activo y busca el nodo seleccionado con un recorrido acotado (`find_selected_text_node_in_frame`), con reintento tras la activación perezosa y verificación de pérdida de `StateType.ACTIVE` y `object:state-changed:active`.
+- **Cierre incondicional al desseleccionar**: eliminada la guarda de *hover* en `_on_selection_cleared` que podía dejar la barra pegada indefinidamente cuando `auto_hide_ms=0`, e invalidación de caché de `libatspi` (`clear_cache()`) en cada chequeo activo (`80 ms`).
+
 ## [1.0.3] — 2026-12-26
 ### Corregido
 - Cierre instantáneo del popup al hacer clic fuera o desseleccionar texto en Chrome/Electron/Wayland mediante un vigilante ligero (`90 ms`, activo únicamente mientras la barra está visible) que detecta al instante cuando `get_n_selections()` cae a `0` o el nodo deja de mostrarse.

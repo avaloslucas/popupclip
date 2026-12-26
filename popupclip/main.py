@@ -495,8 +495,8 @@ class PopupClipApp:
         self._show_bar_for_text(text, x, y, bottom_y)
 
     def _on_selection_cleared(self) -> None:
-        if self._floating_bar.hovered:
-            return
+        # Always hide on a genuine deselect / click-outside / window-deactivation
+        # (never let a stale XWayland hover flag pin FloatingBar open forever).
         if not self._translate_popover.visible and not self._send_to_popover.visible:
             if self._floating_bar.visible:
                 self._floating_bar.hide()

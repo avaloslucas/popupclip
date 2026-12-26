@@ -1,13 +1,14 @@
-# PopupClip (v1.0.3)
+# PopupClip (v1.0.4)
 
 Mini barra flotante nativa para **Linux / GNOME (Wayland + XWayland)** integrada al *system tray* (`AyatanaAppIndicator3`) y al portapapeles de GNOME, sin necesidad de `gnome-extensions`. Al seleccionar texto en cualquier ventana, aparece junto al cursor una barra flotante sin robar foco con acciones instantáneas.
 
-📦 **Descargar `.AppImage` para Linux:** [Último Release (v1.0.3)](https://github.com/avaloslucas/popupclip/releases/latest)
+📦 **Descargar `.AppImage` para Linux:** [Último Release (v1.0.4)](https://github.com/avaloslucas/popupclip/releases/latest)
 
-## Novedades de la última versión (v1.0.3)
+## Novedades de la última versión (v1.0.4)
 
-- **Cierre instantáneo en Chrome / Electron / Wayland:** vigilante ligero (`90 ms`, activo únicamente mientras la barra está visible) que detecta al instante cuando `get_n_selections()` cae a `0` o el nodo deja de mostrarse al hacer clic fuera o desseleccionar texto.
-- **Cierre inmediato sin retardo por eventos AT-SPI:** manejo robusto con `startswith()` (compatible con subtipos/dos puntos de `libatspi`) para `object:text-selection-changed` vacío, `window:activate`, `window:deactivate`, `object:state-changed:focused`, `object:text-caret-moved` y `mouse:button:1p` fuera de la barra. Ver historial completo en [CHANGELOG.md](CHANGELOG.md).
+- **Activación automática del árbol AT-SPI de Chrome y Electron en Wayland:** despierta suavemente los frames con carga perezosa (`get_attributes()` + `clear_cache()`) sin activar `screen-reader-enabled` ni Orca, logrando eventos reales de selección/deselección y coordenadas precisas.
+- **Descubrimiento BFS del nodo y ventana activa en selecciones `PRIMARY`:** identifica el frame activo y busca el nodo seleccionado mediante recorrido acotado (`find_selected_text_node_in_frame`), con reintento tras la activación perezosa y verificación de pérdida de `StateType.ACTIVE` y `object:state-changed:active`.
+- **Cierre incondicional al desseleccionar:** eliminada la guarda de *hover* en `_on_selection_cleared` (que podía dejar la barra visible cuando `auto_hide_ms=0`) e invalidación de caché de `libatspi` (`clear_cache()`) en cada chequeo activo (`80 ms`). Ver historial completo en [CHANGELOG.md](CHANGELOG.md).
 
 ## Características principales
 
@@ -17,11 +18,11 @@ Mini barra flotante nativa para **Linux / GNOME (Wayland + XWayland)** integrada
 
 ## Instalación rápida (Linux `.AppImage`)
 
-1. Descargá `PopupClip-1.0.3-x86_64.AppImage` desde la sección [Releases](https://github.com/avaloslucas/popupclip/releases).
+1. Descargá `PopupClip-1.0.4-x86_64.AppImage` desde la sección [Releases](https://github.com/avaloslucas/popupclip/releases).
 2. Dale permisos de ejecución y ejecutalo:
    ```bash
-   chmod +x PopupClip-1.0.3-x86_64.AppImage
-   ./PopupClip-1.0.3-x86_64.AppImage
+   chmod +x PopupClip-1.0.4-x86_64.AppImage
+   ./PopupClip-1.0.4-x86_64.AppImage
    ```
 3. Desde **Preferencias → General** o el menú del **systray**, pulsá **Instalar en el sistema** para integrarlo al menú de GNOME y al inicio automático mediante [appimage-setup](https://github.com/avaloslucas/appimage-setup).
 

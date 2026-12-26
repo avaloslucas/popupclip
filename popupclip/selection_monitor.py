@@ -11,9 +11,10 @@ Combines:
 
 from __future__ import annotations
 
+from collections import deque
 import os
 import time
-from typing import Callable
+from typing import Any, Callable
 
 import gi
 
@@ -36,8 +37,163 @@ from .positioning import (
 BUTTON_POLL_MS = 45
 BUTTON_POLL_MAX_TICKS = 8
 CLEAR_DEBOUNCE_MS = 35
-ACTIVE_WATCH_MS = 90
+ACTIVE_WATCH_MS = 80
+DISMISS_GRACE_SEC = 0.15
 PRIMARY_FALLBACK_TIMEOUT_MS = 150
+
+_PRUNED_SCAN_ROLES = frozenset(
+    {
+        Atspi.Role.TOOL_BAR,
+        Atspi.Role.MENU_BAR,
+        Atspi.Role.MENU,
+        Atspi.Role.POPUP_MENU,
+        Atspi.Role.STATUS_BAR,
+        Atspi.Role.SCROLL_BAR,
+        Atspi.Role.TOOL_TIP,
+    }
+)
+
+_SKIP_WAKEUP_APPS = frozenset(
+    {
+        "gnome-shell",
+        "mutter-x11-frames",
+        "ibus-extension-gtk3",
+        "xdg-desktop-portal-gtk",
+        "update-notifier",
+        "evolution-alarm-notify",
+    }
+)
+
+
+def _safe_clear_cache(node: Any) -> None:
+    try:
+        clear_fn = getattr(node, "clear_cache", None)
+        if callable(clear_fn):
+            clear_fn()
+    except Exception:
+        pass
+
+
+def _find_enclosing_frame(node: Any) -> Any | None:
+    """Walks up AT-SPI parents to find the containing FRAME/WINDOW/DIALOG."""
+    cur = node
+    for _ in range(25):
+        if cur is None:
+            return None
+        try:
+            role = cur.get_role()
+            if role in (Atspi.Role.FRAME, Atspi.Role.WINDOW, Atspi.Role.DIALOG):
+                return cur
+            cur = cur.get_parent()
+        except Exception:
+            return None
+    return None
+
+
+def wake_atspi_frame(frame: Any) -> bool:
+    """Gently wakes Chromium/Electron's lazy AT-SPI renderer tree without enabling ScreenReader/Orca.
+
+    On Linux Wayland when toolkit-accessibility=true and screen-reader-enabled=false,
+    Chrome and Electron register their top-level FRAME with child_count>0 but return
+    None for get_child_at_index(0) until an AT-SPI client queries get_attributes().
+    Returns True if a wakeup call was issued.
+    """
+    if frame is None:
+        return False
+    try:
+        if frame.get_child_count() <= 0:
+            return False
+        if frame.get_child_at_index(0) is not None:
+            return False
+        frame.get_attributes()
+        _safe_clear_cache(frame)
+        return True
+    except Exception:
+        return False
+
+
+def find_selected_text_node_in_frame(
+    frame: Any,
+    *,
+    max_nodes: int = 180,
+    max_depth: int = 14,
+    budget_sec: float = 0.045,
+) -> tuple[Any | None, int, int, bool]:
+    """Bounded BFS inside an active FRAME to locate a live text selection (or awake document).
+
+    Returns `(selected_node, start_offset, end_offset, saw_awake_document)`.
+    """
+    if frame is None:
+        return None, 0, 0, False
+
+    deadline = time.monotonic() + budget_sec
+    queue: deque[tuple[Any, int]] = deque([(frame, 0)])
+    visited = 0
+    saw_awake_document = False
+    doc_selection: tuple[Any, int, int] | None = None
+    extra_after_doc = 0
+
+    while queue and visited < max_nodes:
+        if (visited & 7) == 7 and time.monotonic() > deadline:
+            break
+        node, depth = queue.popleft()
+        visited += 1
+
+        try:
+            role = node.get_role()
+        except Exception:
+            continue
+
+        if depth > 0 and role in _PRUNED_SCAN_ROLES:
+            continue
+
+        is_doc = role in (Atspi.Role.DOCUMENT_WEB, Atspi.Role.DOCUMENT_TEXT, Atspi.Role.DOCUMENT_FRAME)
+        if is_doc:
+            saw_awake_document = True
+
+        # Check live selection on non-frame content nodes
+        if depth > 0:
+            try:
+                ti = node.get_text_iface()
+                if ti is not None and ti.get_n_selections() > 0:
+                    sel = ti.get_selection(0)
+                    s, e = int(sel.start_offset), int(sel.end_offset)
+                    if e > s:
+                        txt = ti.get_text(s, e) or ""
+                        if txt.strip():
+                            if is_doc:
+                                if doc_selection is None:
+                                    doc_selection = (node, s, e)
+                            else:
+                                # Leaf / paragraph / entry selection: best precision
+                                return node, s, e, True
+            except Exception:
+                pass
+
+        if doc_selection is not None:
+            extra_after_doc += 1
+            if extra_after_doc >= 28:
+                return doc_selection[0], doc_selection[1], doc_selection[2], True
+
+        if depth >= max_depth:
+            continue
+
+        try:
+            n_ch = int(node.get_child_count())
+        except Exception:
+            continue
+        limit = min(n_ch, 24)
+        for idx in range(limit):
+            try:
+                child = node.get_child_at_index(idx)
+            except Exception:
+                child = None
+            if child is not None:
+                queue.append((child, depth + 1))
+
+    if doc_selection is not None:
+        return doc_selection[0], doc_selection[1], doc_selection[2], True
+    return None, 0, 0, saw_awake_document
 
 
 def is_accessibility_enabled() -> bool:
@@ -152,6 +308,8 @@ class SelectionMonitor:
         self._button_poll_id = 0
         self._clear_debounce_id = 0
         self._active_watch_id = 0
+        self._wakeup_timer_id = 0
+        self._active_watch_ticks = 0
         self._poll_ticks = 0
         self._poll_last_xy: tuple[int, int] = (0, 0)
         self._poll_static_ticks = 0
@@ -162,6 +320,8 @@ class SelectionMonitor:
         self._last_valid_atspi_at = 0.0
         self._active_selection_app = ""
         self._active_selection_node = None
+        self._active_selection_frame = None
+        self._woke_frames_at: dict[str, float] = {}
         self._last_app_name = ""
         self._last_app_time = 0.0
         self._last_err_log_at = 0.0
@@ -201,11 +361,12 @@ class SelectionMonitor:
             self._stale_x11_pointer = (px, py)
 
     def _start_active_watch(self) -> None:
-        """Runs a lightweight 90ms poll ONLY while FloatingBar is visible to catch instant deselects
-        in apps (like Chrome/Electron on Wayland) that don't emit events when clicking blank space."""
+        """Runs a lightweight 80ms poll ONLY while FloatingBar is visible to catch instant deselects
+        and window switches in apps (like Chrome/Electron on Wayland) that don't clear PRIMARY."""
         self._stop_active_watch()
-        if self._active_selection_node is None:
+        if self._active_selection_node is None and self._active_selection_frame is None:
             return
+        self._active_watch_ticks = 0
         self._active_watch_id = GLib.timeout_add(ACTIVE_WATCH_MS, self._poll_active_selection)
 
     def _stop_active_watch(self) -> None:
@@ -219,6 +380,7 @@ class SelectionMonitor:
         if node is None:
             return True
         try:
+            _safe_clear_cache(node)
             states = node.get_state_set()
             if states is not None:
                 if states.contains(Atspi.StateType.DEFUNCT) or not states.contains(Atspi.StateType.SHOWING):
@@ -229,21 +391,171 @@ class SelectionMonitor:
             if text_iface.get_n_selections() <= 0:
                 return False
             sel = text_iface.get_selection(0)
-            if int(sel.end_offset) <= int(sel.start_offset):
+            s, e = int(sel.start_offset), int(sel.end_offset)
+            if e <= s:
+                return False
+            txt = text_iface.get_text(s, e)
+            if txt is not None and not str(txt).strip():
+                return False
+            return True
+        except Exception:
+            return False
+
+    def _check_active_frame_still_active(self) -> bool:
+        """Returns True if the tracked source window frame is still visible and active."""
+        frame = self._active_selection_frame
+        if frame is None:
+            return True
+        try:
+            _safe_clear_cache(frame)
+            states = frame.get_state_set()
+            if states is None:
+                return True
+            if states.contains(Atspi.StateType.DEFUNCT) or not states.contains(Atspi.StateType.SHOWING):
+                return False
+            if not states.contains(Atspi.StateType.ACTIVE):
                 return False
             return True
         except Exception:
             return False
 
     def _poll_active_selection(self) -> bool:
+        self._active_watch_ticks += 1
         if self._pending_payload is not None:
             return GLib.SOURCE_CONTINUE
-        if not self._check_active_node_still_selected():
+
+        if not self._check_active_frame_still_active():
             self._active_watch_id = 0
             self._active_selection_node = None
+            self._active_selection_frame = None
             self._emit_cleared_now()
             return GLib.SOURCE_REMOVE
+
+        if self._active_selection_node is not None:
+            if not self._check_active_node_still_selected():
+                self._active_watch_id = 0
+                self._active_selection_node = None
+                self._active_selection_frame = None
+                self._emit_cleared_now()
+                return GLib.SOURCE_REMOVE
+            return GLib.SOURCE_CONTINUE
+
+        # Late-wakeup discovery: if Chrome/Electron just woke up after wake_atspi_frame(),
+        # bind the live selected text node (or dismiss immediately if awake document has 0 selections).
+        if self._active_selection_frame is not None and self._active_watch_ticks in (2, 4):
+            _safe_clear_cache(self._active_selection_frame)
+            found_node, _s, _e, saw_doc = find_selected_text_node_in_frame(
+                self._active_selection_frame,
+                max_nodes=140,
+                budget_sec=0.035,
+            )
+            if found_node is not None:
+                self._active_selection_node = found_node
+            elif saw_doc:
+                self._active_watch_id = 0
+                self._active_selection_frame = None
+                self._emit_cleared_now()
+                return GLib.SOURCE_REMOVE
+
         return GLib.SOURCE_CONTINUE
+
+    def _wake_frame_throttled(self, frame: Any, key: str) -> bool:
+        now = time.monotonic()
+        if (now - self._woke_frames_at.get(key, 0.0)) < 3.0:
+            return False
+        if wake_atspi_frame(frame):
+            self._woke_frames_at[key] = now
+            return True
+        return False
+
+    def _wake_desktop_frames_once(self) -> bool:
+        """Startup pass: wakes sleeping Chrome/Electron AT-SPI trees so they emit selection & deselect events."""
+        self._wakeup_timer_id = 0
+        if not self._atspi_active:
+            return GLib.SOURCE_REMOVE
+        try:
+            desk = Atspi.get_desktop(0)
+            if desk is None:
+                return GLib.SOURCE_REMOVE
+            n_apps = int(desk.get_child_count())
+            for i in range(n_apps):
+                app = desk.get_child_at_index(i)
+                if app is None:
+                    continue
+                try:
+                    pid = int(app.get_process_id())
+                    if pid == self._own_pid:
+                        continue
+                    aname = (app.get_name() or "").strip()
+                    if aname.lower() in _SKIP_WAKEUP_APPS or self._is_excluded(aname):
+                        continue
+                    n_frames = min(int(app.get_child_count()), 6)
+                    for j in range(n_frames):
+                        fr = app.get_child_at_index(j)
+                        if fr is not None:
+                            self._wake_frame_throttled(fr, f"{pid}:{j}")
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return GLib.SOURCE_REMOVE
+
+    def _discover_active_frame_and_selection(
+        self,
+        *,
+        allow_anchor: bool,
+    ) -> tuple[Any | None, Any | None, SelectionAnchor | None, str]:
+        """Finds the currently ACTIVE AT-SPI frame, wakes Chromium/Electron if asleep, and locates selection."""
+        if not self._atspi_active:
+            return None, None, None, ""
+        try:
+            desk = Atspi.get_desktop(0)
+            if desk is None:
+                return None, None, None, ""
+            n_apps = int(desk.get_child_count())
+            for i in range(n_apps):
+                app = desk.get_child_at_index(i)
+                if app is None:
+                    continue
+                try:
+                    pid = int(app.get_process_id())
+                    if pid == self._own_pid:
+                        continue
+                    aname = (app.get_name() or "").strip()
+                    if aname.lower() in _SKIP_WAKEUP_APPS:
+                        continue
+                    n_frames = min(int(app.get_child_count()), 8)
+                    for j in range(n_frames):
+                        fr = app.get_child_at_index(j)
+                        if fr is None:
+                            continue
+                        _safe_clear_cache(fr)
+                        st = fr.get_state_set()
+                        if st is None or not st.contains(Atspi.StateType.ACTIVE):
+                            continue
+                        if self._is_excluded(aname):
+                            return None, None, None, aname
+                        self._wake_frame_throttled(fr, f"{pid}:{j}")
+                        sel_node, s, e, _saw_doc = find_selected_text_node_in_frame(fr)
+                        anchor = None
+                        if allow_anchor and sel_node is not None:
+                            ti = sel_node.get_text_iface()
+                            if ti is not None:
+                                if self._shell_screen_size is None:
+                                    self._shell_screen_size = query_gnome_shell_screen_size()
+                                anchor = extract_atspi_selection_anchor(
+                                    sel_node,
+                                    ti,
+                                    s,
+                                    e,
+                                    shell_screen_size=self._shell_screen_size,
+                                )
+                        return fr, sel_node, anchor, aname
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return None, None, None, ""
 
     def _handle_atspi_mouse_event(self, event) -> None:
         try:
@@ -288,6 +600,7 @@ class SelectionMonitor:
                 d_listener = Atspi.EventListener.new(self._handle_atspi_dismiss_event)
                 d_listener.register("object:text-caret-moved")
                 d_listener.register("object:state-changed:focused")
+                d_listener.register("object:state-changed:active")
                 d_listener.register("window:activate")
                 d_listener.register("window:deactivate")
                 self._dismiss_listener = d_listener
@@ -304,6 +617,7 @@ class SelectionMonitor:
                 self._mouse_listener = None
 
             self._atspi_active = True
+            self._wakeup_timer_id = GLib.timeout_add(300, self._wake_desktop_frames_once)
             print("[PopupClip] AT-SPI2 selection monitor activo (Wayland + XWayland).")
             return True
         except Exception as exc:
@@ -328,43 +642,62 @@ class SelectionMonitor:
             print(f"[PopupClip] AT-SPI event warning: {exc}")
 
     def _should_accept_clear(self, app_name: str) -> bool:
-        # Don't dismiss while a brand-new selection is queued or arrived <220ms ago
+        # Don't dismiss while a brand-new selection is queued or arrived <150ms ago
         if self._pending_payload is not None:
             return False
-        if (time.monotonic() - self._last_valid_atspi_at) < 0.22:
+        if (time.monotonic() - self._last_valid_atspi_at) < DISMISS_GRACE_SEC:
             return False
         # Do NOT compare Atspi.Accessible proxy object identity (new wrapper per D-Bus event!)
-        if self._active_selection_app and app_name and app_name != self._active_selection_app:
+        if self._active_selection_app and app_name and app_name.lower() != self._active_selection_app.lower():
             return False
         return True
 
     def _handle_atspi_dismiss_event(self, event) -> None:
         if not self._config.get("enabled", True):
             return
-        # Short grace window right after a real selection so the selection's own caret/focus doesn't cancel it
-        now = time.monotonic()
-        if (now - self._last_valid_atspi_at) < 0.22 or (now - self._last_emitted_at) < 0.22:
-            return
-        if self._pending_payload is not None:
-            return
-
         source = getattr(event, "source", None)
         if source is None:
             return
+        aname = ""
+        pid = 0
         try:
             app = source.get_application()
-            if app is not None and app.get_process_id() == self._own_pid:
-                return
+            if app is not None:
+                pid = int(app.get_process_id())
+                if pid == self._own_pid:
+                    return
+                try:
+                    aname = (app.get_name() or "").strip()
+                except Exception:
+                    aname = ""
         except Exception:
             return
 
         etype = str(getattr(event, "type", "") or "")
-        if etype.startswith("window:activate") or etype.startswith("window:deactivate"):
+        detail1 = int(getattr(event, "detail1", 0) or 0)
+
+        # Wake newly activated Chromium/Electron frames lazily so their web selections emit AT-SPI
+        if (etype.startswith("window:activate") or (etype.startswith("object:state-changed:active") and detail1 == 1)):
+            if aname.lower() not in _SKIP_WAKEUP_APPS and not self._is_excluded(aname):
+                self._wake_frame_throttled(source, f"{pid}:{aname}")
+
+        # Short grace window right after a real selection so the selection's own caret/focus doesn't cancel it
+        now = time.monotonic()
+        if (now - self._last_valid_atspi_at) < DISMISS_GRACE_SEC or (now - self._last_emitted_at) < DISMISS_GRACE_SEC:
+            return
+        if self._pending_payload is not None:
+            return
+
+        if (
+            etype.startswith("window:activate")
+            or etype.startswith("window:deactivate")
+            or etype.startswith("object:state-changed:active")
+        ):
             self._emit_cleared_now()
             return
 
         if etype.startswith("object:state-changed:focused"):
-            if int(getattr(event, "detail1", 0) or 0) == 1:
+            if detail1 == 1:
                 self._emit_cleared_now()
             return
 
@@ -427,6 +760,7 @@ class SelectionMonitor:
 
             self._last_valid_atspi_at = time.monotonic()
             self._active_selection_node = source
+            self._active_selection_frame = _find_enclosing_frame(source)
             self._cancel_clear_timer()
 
             if self._shell_screen_size is None:
@@ -486,9 +820,9 @@ class SelectionMonitor:
 
         def on_text(text: str) -> None:
             if not text or not text.strip():
-                # Selection was cleared in GTK/XWayland/Wayland app
-                if self._pending_payload is None and (time.monotonic() - self._last_valid_atspi_at) > 0.25:
-                    self._schedule_cleared(delay_ms=80)
+                # Selection was cleared in GTK/XWayland/Wayland app -> dismiss immediately
+                if self._pending_payload is None and (time.monotonic() - self._last_valid_atspi_at) > DISMISS_GRACE_SEC:
+                    self._emit_cleared_now()
                 return
             if self._clipboard.has_active_toplevel_focus() or self._is_recent_excluded_app():
                 return
@@ -656,6 +990,29 @@ class SelectionMonitor:
 
         self._last_emitted_text = trimmed
         self._last_emitted_at = now
+
+        has_fresh_atspi = (
+            source_kind == "atspi"
+            or (self._active_selection_node is not None and (now - self._last_valid_atspi_at) <= 1.2)
+        )
+        if not has_fresh_atspi:
+            self._active_selection_node = None
+            self._active_selection_frame = None
+            disc_frame, disc_node, disc_anchor, disc_app = self._discover_active_frame_and_selection(
+                allow_anchor=(anchor is None)
+            )
+            if disc_app and self._is_excluded(disc_app):
+                return
+            if disc_frame is not None:
+                self._active_selection_frame = disc_frame
+            if disc_node is not None:
+                self._active_selection_node = disc_node
+                self._last_valid_atspi_at = now
+            if anchor is None and disc_anchor is not None:
+                anchor = disc_anchor
+            if not app_name and disc_app:
+                app_name = disc_app
+
         if app_name:
             self._active_selection_app = app_name
 
@@ -667,7 +1024,7 @@ class SelectionMonitor:
 
         self._clipboard.record_history(text)
         self._on_selection(text, resolved.x, resolved.top_y, resolved.bottom_y, source_kind)
-        if self._active_selection_node is not None:
+        if self._active_selection_node is not None or self._active_selection_frame is not None:
             self._start_active_watch()
 
     def summon_manually(self) -> None:
@@ -707,8 +1064,17 @@ class SelectionMonitor:
         self._clear_timers()
         self._cancel_clear_timer()
         self._stop_active_watch()
+        if self._wakeup_timer_id:
+            GLib.source_remove(self._wakeup_timer_id)
+            self._wakeup_timer_id = 0
         if self._dismiss_listener is not None:
-            for ev in ("object:text-caret-moved", "object:state-changed:focused", "window:activate", "window:deactivate"):
+            for ev in (
+                "object:text-caret-moved",
+                "object:state-changed:focused",
+                "object:state-changed:active",
+                "window:activate",
+                "window:deactivate",
+            ):
                 try:
                     self._dismiss_listener.deregister(ev)
                 except Exception:

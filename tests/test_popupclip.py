@@ -336,11 +336,15 @@ class TestConfigAndSecurity(unittest.TestCase):
 
             # 2) Dismiss events with libatspi colon subtypes trigger immediate clear
             class FakeApp:
-                def __init__(self, pid):
+                def __init__(self, pid, name="Google Chrome"):
                     self._pid = pid
+                    self._name = name
 
                 def get_process_id(self):
                     return self._pid
+
+                def get_name(self):
+                    return self._name
 
             class FakeSel:
                 def __init__(self, s, e):
@@ -348,25 +352,32 @@ class TestConfigAndSecurity(unittest.TestCase):
                     self.end_offset = e
 
             class FakeText:
-                def __init__(self, n_sel=0):
+                def __init__(self, n_sel=0, text="seleccionado"):
                     self.n_sel = n_sel
+                    self.text = text
 
                 def get_n_selections(self):
                     return self.n_sel
 
                 def get_selection(self, _i):
-                    return FakeSel(0, 5) if self.n_sel > 0 else FakeSel(0, 0)
+                    return FakeSel(0, len(self.text)) if self.n_sel > 0 else FakeSel(0, 0)
+
+                def get_text(self, s, e):
+                    return self.text[s:e]
 
             class FakeStateSet:
-                def __init__(self, showing=True, defunct=False):
+                def __init__(self, showing=True, defunct=False, active=True):
                     self.showing = showing
                     self.defunct = defunct
+                    self.active = active
 
                 def contains(self, st):
                     if st == Atspi.StateType.SHOWING:
                         return self.showing
                     if st == Atspi.StateType.DEFUNCT:
                         return self.defunct
+                    if st == Atspi.StateType.ACTIVE:
+                        return self.active
                     return False
 
             class FakeEvent:
@@ -387,18 +398,22 @@ class TestConfigAndSecurity(unittest.TestCase):
                 def get_state_set(self):
                     return self._states
 
+                def get_child_count(self):
+                    return 0
+
             mon._last_valid_atspi_at = time.monotonic() - 1.0
             mon._last_emitted_at = time.monotonic() - 1.0
 
             mon._handle_atspi_dismiss_event(FakeEvent("window:activate:"))
             mon._handle_atspi_dismiss_event(FakeEvent("window:deactivate:"))
+            mon._handle_atspi_dismiss_event(FakeEvent("object:state-changed:active", detail1=0))
             mon._handle_atspi_dismiss_event(FakeEvent("object:state-changed:focused", detail1=1))
             mon._handle_atspi_dismiss_event(FakeEvent("object:text-caret-moved"))
-            self.assertEqual(len(cleared_count), 4)
+            self.assertEqual(len(cleared_count), 5)
 
             # Own PID events must NOT trigger dismiss
             mon._handle_atspi_dismiss_event(FakeEvent("window:activate:", pid=os.getpid()))
-            self.assertEqual(len(cleared_count), 4)
+            self.assertEqual(len(cleared_count), 5)
 
             # 3) Active watcher detects Chrome click-to-deselect (n_sel drops 1 -> 0 without event)
             live_node = FakeEvent("dummy")
@@ -409,8 +424,102 @@ class TestConfigAndSecurity(unittest.TestCase):
             live_node._text = FakeText(0)
             self.assertFalse(mon._check_active_node_still_selected())
             mon._poll_active_selection()
-            self.assertEqual(len(cleared_count), 5)
+            self.assertEqual(len(cleared_count), 6)
             self.assertIsNone(mon._active_selection_node)
+
+            # 4) Active frame watcher dismisses immediately when source window loses ACTIVE state
+            live_frame = FakeEvent("dummy-frame")
+            live_frame._states = FakeStateSet(showing=True, defunct=False, active=True)
+            mon._active_selection_frame = live_frame
+            self.assertTrue(mon._check_active_frame_still_active())
+            live_frame._states.active = False
+            self.assertFalse(mon._check_active_frame_still_active())
+            mon._poll_active_selection()
+            self.assertEqual(len(cleared_count), 7)
+            self.assertIsNone(mon._active_selection_frame)
+
+    def test_atspi_lazy_frame_wakeup_and_bfs_selection_discovery(self):
+        import gi
+
+        gi.require_version("Atspi", "2.0")
+        from gi.repository import Atspi
+        from popupclip.selection_monitor import find_selected_text_node_in_frame, wake_atspi_frame
+
+        class FakeSel:
+            def __init__(self, s, e):
+                self.start_offset = s
+                self.end_offset = e
+
+        class FakeText:
+            def __init__(self, text, selected=False):
+                self._text = text
+                self._selected = selected
+
+            def get_n_selections(self):
+                return 1 if self._selected else 0
+
+            def get_selection(self, _i):
+                return FakeSel(0, len(self._text)) if self._selected else FakeSel(0, 0)
+
+            def get_text(self, s, e):
+                return self._text[s:e]
+
+        class FakeNode:
+            def __init__(self, role, *, children=None, text=None, lazy_sleep=False):
+                self._role = role
+                self._children = children or []
+                self._text = text
+                self._lazy_sleep = lazy_sleep
+                self.attrs_called = False
+                self.cache_cleared = False
+
+            def get_role(self):
+                return self._role
+
+            def get_child_count(self):
+                return 1 if self._lazy_sleep else len(self._children)
+
+            def get_child_at_index(self, i):
+                if self._lazy_sleep:
+                    return None
+                return self._children[i]
+
+            def get_attributes(self):
+                self.attrs_called = True
+                self._lazy_sleep = False
+                return {"class": "BrowserRootView"}
+
+            def clear_cache(self):
+                self.cache_cleared = True
+
+            def get_text_iface(self):
+                return self._text
+
+        # Sleeping Chromium/Electron frame wakes up on get_attributes()
+        sleeping_frame = FakeNode(Atspi.Role.FRAME, children=[FakeNode(Atspi.Role.PANEL)], lazy_sleep=True)
+        self.assertTrue(wake_atspi_frame(sleeping_frame))
+        self.assertTrue(sleeping_frame.attrs_called)
+        self.assertTrue(sleeping_frame.cache_cleared)
+        # Second call sees awake child -> no-op
+        self.assertFalse(wake_atspi_frame(sleeping_frame))
+
+        # BFS skips huge toolbar and finds leaf selected paragraph inside DOCUMENT_WEB
+        toolbar = FakeNode(Atspi.Role.TOOL_BAR, children=[FakeNode(Atspi.Role.PUSH_BUTTON) for _ in range(50)])
+        para = FakeNode(Atspi.Role.PARAGRAPH, text=FakeText("Texto seleccionado en Chrome", selected=True))
+        doc = FakeNode(Atspi.Role.DOCUMENT_WEB, children=[para], text=FakeText("\ufffc", selected=True))
+        root = FakeNode(Atspi.Role.FRAME, children=[toolbar, FakeNode(Atspi.Role.PANEL, children=[doc])])
+
+        node, s, e, saw_doc = find_selected_text_node_in_frame(root)
+        self.assertIs(node, para)
+        self.assertEqual((s, e), (0, len("Texto seleccionado en Chrome")))
+        self.assertTrue(saw_doc)
+
+        # Deselected awake document returns (None, 0, 0, True)
+        para._text._selected = False
+        doc._text._selected = False
+        node2, _s2, _e2, saw_doc2 = find_selected_text_node_in_frame(root)
+        self.assertIsNone(node2)
+        self.assertTrue(saw_doc2)
 
 
 class TestSequentialSendToAndUX(unittest.TestCase):
