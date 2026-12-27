@@ -9,6 +9,7 @@ run natively on Wayland.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import os
 import signal
 import socket
@@ -23,9 +24,10 @@ os.environ["GDK_BACKEND"] = "x11"
 
 import gi
 
+gi.require_version("Gdk", "3.0")
 gi.require_version("GLib", "2.0")
 gi.require_version("Gtk", "3.0")
-from gi.repository import GLib, Gtk
+from gi.repository import Gdk, GLib, Gtk
 
 from . import __app_name__, __author__, __author_email__, __repo_url__, __version__
 from .actions import ActionExecutor, SendTarget
@@ -55,7 +57,7 @@ from .ui.styles import install_css
 from .ui.translate_popover import TranslatePopover
 from .ui.tray import TrayIndicator
 from .ui.update_dialog import UpdateDialog, send_desktop_notification
-from .updater import UpdateInfo, check_for_updates, spawn_restarted_appimage
+from .updater import UpdateInfo, check_for_updates, format_update_status_message, spawn_restarted_appimage
 
 UPDATE_CHECK_INITIAL_DELAY_MS = 4000
 UPDATE_CHECK_INTERVAL_SEC = 12 * 3600
@@ -66,6 +68,27 @@ def _socket_path() -> str:
     if runtime_dir and os.path.isdir(runtime_dir):
         return os.path.join(runtime_dir, "popupclip.sock")
     return f"/tmp/popupclip-{os.getuid()}.sock"
+
+
+def _lock_path() -> str:
+    return _socket_path().removesuffix(".sock") + ".lock"
+
+
+def _acquire_instance_lock() -> int | None:
+    """Non-blocking exclusive flock ensuring single-instance mutual exclusion across simultaneous launches."""
+    path = _lock_path()
+    fd = -1
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return None
 
 
 def _send_ipc_command(cmd: str) -> bool:
@@ -97,28 +120,32 @@ def _register_unix_signal(signum: int, handler: Callable[[], None]) -> None:
 
 
 class PopupClipApp:
-    def __init__(self, *, open_prefs_on_start: bool = False):
+    def __init__(self, *, open_prefs_on_start: bool = False, instance_lock_fd: int | None = None):
         GLib.set_prgname("popupclip")
         GLib.set_application_name("PopupClip")
         install_css()
 
         self._config = ConfigManager()
         set_language(self._config.get("ui_language", "auto"))
-        self._clipboard = ClipboardManager(self._config)
+        self._clipboard = ClipboardManager(self._config, original_gdk_backend=_ORIGINAL_GDK_BACKEND)
         self._actions = ActionExecutor(
             self._config,
             self._clipboard,
             original_gdk_backend=_ORIGINAL_GDK_BACKEND,
         )
-        self._translator = Translator(self._config)
+        self._translator = Translator(self._config, original_gdk_backend=_ORIGINAL_GDK_BACKEND)
         self._prefs_window: PreferencesWindow | None = None
         self._scratchpad_window: ScratchpadWindow | None = None
         self._update_dialog: UpdateDialog | None = None
         self._ipc_server: socket.socket | None = None
+        self._ipc_owned_socket_path: str | None = None
+        self._instance_lock_fd = instance_lock_fd
         self._running = True
         self._a11y_just_enabled = False
         self._install_busy = False
+        self._uninstall_dialog_open = False
         self._checking_updates = False
+        self._prefs_sync_idle_id = 0
         self._latest_update_info: UpdateInfo | None = None
         self._update_status_text = tr(
             "Versión actual: v{v} · {url}",
@@ -127,8 +154,10 @@ class PopupClipApp:
             url=__repo_url__,
         )
         self._notified_update_version: str = ""
+        self._installed_cached: bool = get_integration_status().installed
         self._startup_update_timer_id = 0
         self._periodic_update_timer_id = 0
+        self._a11y_toast_timer_id = 0
 
         # Ensure GNOME accessibility (AT-SPI2) is enabled so Wayland apps emit text-selection events
         if not is_accessibility_enabled():
@@ -176,6 +205,8 @@ class PopupClipApp:
             on_selection=self._on_selection,
             on_selection_cleared=self._on_selection_cleared,
             is_bar_hovered=lambda: self._floating_bar.hovered,
+            is_point_on_any_popup=self._is_point_on_any_popup,
+            has_any_popup_visible=self._has_any_popup_visible,
         )
 
         self._tray = TrayIndicator(
@@ -191,15 +222,16 @@ class PopupClipApp:
             on_clear_scratchpad=self._on_clear_scratchpad,
             get_last_app=lambda: self._monitor.last_app_name,
             on_accessibility_enabled=self._on_accessibility_enabled,
-            get_is_installed=lambda: get_integration_status().installed,
+            get_is_installed=lambda: self._installed_cached,
             on_toggle_install=self.toggle_system_install,
             get_available_update=lambda: self._latest_update_info,
             on_check_updates=lambda: self.check_updates(interactive=True),
             on_open_update_dialog=self.open_update_dialog,
             on_quit=self.quit,
-            accessibility_just_enabled=self._a11y_just_enabled,
+            get_a11y_just_enabled=lambda: self._a11y_just_enabled,
         )
 
+        self._actions.scratchpad.on_change(lambda: self._tray.schedule_rebuild() if self._running else None)
         self._config.on_change(self._on_config_changed)
         self._monitor.start()
         self._start_ipc_server()
@@ -215,19 +247,19 @@ class PopupClipApp:
             )
 
         if self._a11y_just_enabled:
-            GLib.timeout_add(
-                700,
-                lambda: (
+            def _show_a11y_toast() -> bool:
+                self._a11y_toast_timer_id = 0
+                if self._running:
                     self._floating_bar.show_toast(
                         tr(
                             "Accesibilidad GNOME activada — reinicia Chrome/Firefox una vez para detectar selección",
                             "GNOME accessibility enabled — restart Chrome/Firefox once to detect text selection",
                         ),
                         top_center=True,
-                    ),
-                    GLib.SOURCE_REMOVE,
-                )[1],
-            )
+                    )
+                return GLib.SOURCE_REMOVE
+
+            self._a11y_toast_timer_id = GLib.timeout_add(700, _show_a11y_toast)
 
         if open_prefs_on_start:
             GLib.idle_add(lambda: (self.open_preferences(), False)[1])
@@ -254,7 +286,14 @@ class PopupClipApp:
         self._actions.scratchpad.clear()
         self._floating_bar.show_toast(tr("Nota de Recortes limpiada ✓", "Clippings Note cleared ✓"), top_center=True)
 
+    def _has_any_popup_visible(self) -> bool:
+        return self._floating_bar.visible or self._translate_popover.visible or self._send_to_popover.visible
+
+    def _is_point_on_any_popup(self, mx: int, my: int) -> bool:
+        return self._translate_popover.contains_point(mx, my) or self._send_to_popover.contains_point(mx, my)
+
     def _refresh_system_views(self) -> None:
+        self._installed_cached = get_integration_status().installed
         self._tray.schedule_rebuild()
         if self._prefs_window is not None:
             self._prefs_window.refresh_system_status()
@@ -303,6 +342,8 @@ class PopupClipApp:
         threading.Thread(target=worker, daemon=True).start()
 
     def _finish_install(self, ok: bool, detail: str) -> None:
+        if not self._running:
+            return
         self._install_busy = False
         self._refresh_system_views()
         if ok:
@@ -318,8 +359,9 @@ class PopupClipApp:
             )
 
     def request_uninstall(self) -> None:
-        if self._install_busy:
+        if self._install_busy or self._uninstall_dialog_open:
             return
+        self._uninstall_dialog_open = True
         parent = self._prefs_window if (self._prefs_window and self._prefs_window.get_visible()) else None
         dialog = Gtk.MessageDialog(
             transient_for=parent,
@@ -347,11 +389,14 @@ class PopupClipApp:
         del_btn = dialog.add_button(tr("Desinstalar", "Uninstall"), Gtk.ResponseType.ACCEPT)
         del_btn.get_style_context().add_class("destructive-action")
         dialog.show_all()
-        resp = dialog.run()
-        remove_data = remove_data_cb.get_active()
-        dialog.destroy()
+        try:
+            resp = dialog.run()
+            remove_data = remove_data_cb.get_active()
+        finally:
+            dialog.destroy()
+            self._uninstall_dialog_open = False
 
-        if resp != Gtk.ResponseType.ACCEPT:
+        if not self._running or resp != Gtk.ResponseType.ACCEPT:
             return
 
         self._install_busy = True
@@ -371,6 +416,8 @@ class PopupClipApp:
         threading.Thread(target=worker, daemon=True).start()
 
     def _finish_uninstall(self, ok: bool, detail: str) -> None:
+        if not self._running:
+            return
         self._install_busy = False
         self._refresh_system_views()
         if ok:
@@ -426,6 +473,8 @@ class PopupClipApp:
         error: str | None,
         interactive: bool,
     ) -> None:
+        if not self._running:
+            return
         self._checking_updates = False
         if error is not None:
             self._update_status_text = error
@@ -436,7 +485,7 @@ class PopupClipApp:
 
         assert info is not None
         self._latest_update_info = info
-        self._update_status_text = info.status_message
+        self._update_status_text = format_update_status_message(info)
         self._refresh_system_views()
 
         if info.update_available:
@@ -451,7 +500,7 @@ class PopupClipApp:
                         v=info.latest_version,
                     ),
                     tr(
-                        "Tenés v{cur}. Abrí el aviso o el ícono del systray para actualizar.",
+                        "Tienes v{cur}. Abre el aviso o el ícono del systray para actualizar.",
                         "You have v{cur}. Open the dialog or tray icon to update.",
                         cur=info.current_version,
                     ),
@@ -467,17 +516,19 @@ class PopupClipApp:
                 )
                 self.open_update_dialog()
         elif interactive:
-            self._floating_bar.show_toast(info.status_message, top_center=True)
+            self._floating_bar.show_toast(self._update_status_text, top_center=True)
 
     def open_update_dialog(self, *, event_time: int = 0) -> None:
-        from gi.repository import Gdk
-
         info = self._latest_update_info
         if info is None or not info.update_available:
             self.check_updates(interactive=True)
             return
 
         if self._update_dialog is not None:
+            if self._update_dialog.busy or self._update_dialog.get_visible():
+                ts = event_time if event_time else Gtk.get_current_event_time()
+                self._update_dialog.present_with_time(ts if ts else Gdk.CURRENT_TIME)
+                return
             try:
                 self._update_dialog.destroy()
             except Exception:
@@ -499,6 +550,8 @@ class PopupClipApp:
         dlg.present_with_time(ts if ts else Gdk.CURRENT_TIME)
 
     def _on_update_installed(self, target_path: Path) -> None:
+        if not self._running:
+            return
         try:
             spawn_restarted_appimage(target_path, original_gdk_backend=_ORIGINAL_GDK_BACKEND)
         except Exception as exc:
@@ -516,6 +569,7 @@ class PopupClipApp:
 
     def _start_ipc_server(self) -> None:
         path = _socket_path()
+        srv: socket.socket | None = None
         try:
             if os.path.exists(path):
                 os.unlink(path)
@@ -525,41 +579,52 @@ class PopupClipApp:
             srv.listen(5)
             srv.settimeout(0.5)
             self._ipc_server = srv
+            self._ipc_owned_socket_path = path
         except Exception:
+            if srv is not None:
+                try:
+                    srv.close()
+                except OSError:
+                    pass
             self._ipc_server = None
+            self._ipc_owned_socket_path = None
             return
 
-        def serve() -> None:
-            while self._running and self._ipc_server is not None:
+        def serve(sock: socket.socket) -> None:
+            while self._running:
                 try:
-                    conn, _ = self._ipc_server.accept()
+                    conn, _ = sock.accept()
                 except socket.timeout:
                     continue
                 except OSError:
                     break
                 try:
-                    conn.settimeout(1.0)
-                    data = conn.recv(64).decode("utf-8", errors="ignore").strip()
-                    conn.close()
+                    with conn:
+                        conn.settimeout(1.0)
+                        data = conn.recv(64).decode("utf-8", errors="ignore").strip()
+                    if not self._running:
+                        break
                     if data == "summon":
-                        GLib.idle_add(lambda: (self._monitor.summon_manually(), False)[1])
+                        GLib.idle_add(lambda: (self._monitor.summon_manually() if self._running else None, False)[1])
                     elif data == "prefs":
-                        GLib.idle_add(lambda: (self.open_preferences(), False)[1])
+                        GLib.idle_add(lambda: (self.open_preferences() if self._running else None, False)[1])
                     elif data == "about":
-                        GLib.idle_add(lambda: (self.open_about(), False)[1])
+                        GLib.idle_add(lambda: (self.open_about() if self._running else None, False)[1])
                     elif data == "quit":
-                        GLib.idle_add(lambda: (self.quit(), False)[1])
+                        GLib.idle_add(lambda: (self.quit() if self._running else None, False)[1])
                 except Exception:
                     pass
 
-        threading.Thread(target=serve, daemon=True).start()
+        threading.Thread(target=serve, args=(srv,), daemon=True).start()
 
     def _on_config_changed(self, key: str, value) -> None:
         if key == "enabled" and not value:
             self._hide_all()
         elif key == "ui_language":
             set_language(value)
-            if self._latest_update_info is None:
+            if self._latest_update_info is not None:
+                self._update_status_text = format_update_status_message(self._latest_update_info)
+            else:
                 self._update_status_text = tr(
                     "Versión actual: v{v} · {url}",
                     "Current version: v{v} · {url}",
@@ -571,8 +636,19 @@ class PopupClipApp:
             if self._scratchpad_window is not None:
                 self._scratchpad_window.refresh_language()
             if self._prefs_window is not None:
-                GLib.idle_add(lambda: (self._prefs_window.rebuild_for_language() if self._prefs_window else None, False)[1])
+                GLib.idle_add(lambda: (self._prefs_window.rebuild_for_language() if self._running and self._prefs_window else None, False)[1])
             self._tray.schedule_rebuild()
+            return
+
+        # Keep an already-open PreferencesWindow in sync when Tray or SendToPopover changes config
+        if self._prefs_window is not None and self._prefs_window.get_visible() and not self._prefs_sync_idle_id:
+            def _sync_prefs() -> bool:
+                self._prefs_sync_idle_id = 0
+                if self._running and self._prefs_window is not None and self._prefs_window.get_visible():
+                    self._prefs_window.sync_from_config()
+                return GLib.SOURCE_REMOVE
+
+            self._prefs_sync_idle_id = GLib.idle_add(_sync_prefs)
 
     def _on_selection(self, text: str, x: int, y: int, bottom_y: int, _source_kind: str) -> None:
         self._tray.schedule_rebuild()
@@ -669,11 +745,13 @@ class PopupClipApp:
 
     def _on_copy_translation(self, translated_text: str, finish_hide: Callable[[], None]) -> None:
         def after_sync() -> None:
+            if not self._running:
+                return
             finish_hide()
             self._floating_bar.show_toast(tr("Traducción copiada ✓", "Translation copied ✓"))
             self._tray.schedule_rebuild()
 
-        self._clipboard.write_clipboard(translated_text, has_focus=True, on_synced=after_sync)
+        self._clipboard.write_clipboard(translated_text, on_synced=after_sync)
 
     def _on_open_translate_web(self, source_text: str, target_lang: str, event_time: int = 0) -> None:
         self._actions.open_uri(build_web_translate_url(source_text, target_lang), event_time=event_time)
@@ -706,9 +784,13 @@ class PopupClipApp:
         # Sync text to GNOME clipboard WHILE SendToPopover still holds XWayland focus,
         # then hide popover and run UNO/AT-SPI sequential dispatch asynchronously off the main thread!
         def after_clipboard_sync() -> None:
+            if not self._running:
+                return
             finish_hide()
 
             def on_dispatched(ok: bool, msg: str) -> None:
+                if not self._running:
+                    return
                 if msg:
                     self._floating_bar.show_toast(msg, error=not ok, top_center=True)
                 self._tray.schedule_rebuild()
@@ -724,21 +806,20 @@ class PopupClipApp:
             except Exception as exc:
                 on_dispatched(False, tr("Error al enviar: {err}", "Error sending: {err}", err=exc))
 
-        self._clipboard.write_clipboard(text, has_focus=True, on_synced=after_clipboard_sync)
+        self._clipboard.write_clipboard(text, on_synced=after_clipboard_sync)
 
     def open_scratchpad_window(self, *, event_time: int = 0) -> None:
-        from gi.repository import Gdk
-
         if self._scratchpad_window is None:
             self._scratchpad_window = ScratchpadWindow(
                 self._actions.scratchpad,
                 on_copy_all=lambda txt: self._clipboard.write_clipboard(
                     txt,
-                    has_focus=True,
                     on_synced=lambda: self._floating_bar.show_toast(
                         tr("Todos los recortes copiados ✓", "All snippets copied ✓"),
                         top_center=True,
-                    ),
+                    )
+                    if self._running
+                    else None,
                 ),
                 on_open_in_writer=lambda: self._actions.open_scratchpad_in_app("libreoffice-writer"),
                 on_open_in_editor=lambda: self._actions.open_scratchpad_in_app("texteditor"),
@@ -752,8 +833,6 @@ class PopupClipApp:
         show_about_dialog(parent=None, event_time=event_time)
 
     def open_preferences(self, *, event_time: int = 0) -> None:
-        from gi.repository import Gdk
-
         if self._prefs_window is None:
             self._prefs_window = PreferencesWindow(
                 self._config,
@@ -771,7 +850,6 @@ class PopupClipApp:
             self._prefs_window.show_all()
         else:
             self._prefs_window.show()
-        self._prefs_window.sync_from_config()
         ts = event_time if event_time else Gtk.get_current_event_time()
         self._prefs_window.present_with_time(ts if ts else Gdk.CURRENT_TIME)
 
@@ -781,7 +859,15 @@ class PopupClipApp:
         self._floating_bar.hide()
 
     def quit(self) -> None:
+        if not self._running:
+            return
         self._running = False
+        if self._prefs_sync_idle_id:
+            GLib.source_remove(self._prefs_sync_idle_id)
+            self._prefs_sync_idle_id = 0
+        if self._a11y_toast_timer_id:
+            GLib.source_remove(self._a11y_toast_timer_id)
+            self._a11y_toast_timer_id = 0
         if self._startup_update_timer_id:
             GLib.source_remove(self._startup_update_timer_id)
             self._startup_update_timer_id = 0
@@ -814,24 +900,38 @@ class PopupClipApp:
             except Exception:
                 pass
             self._ipc_server = None
-        path = _socket_path()
-        if os.path.exists(path):
+        if self._ipc_owned_socket_path and os.path.exists(self._ipc_owned_socket_path):
             try:
-                os.unlink(path)
+                os.unlink(self._ipc_owned_socket_path)
             except OSError:
                 pass
+            self._ipc_owned_socket_path = None
+        if self._instance_lock_fd is not None:
+            try:
+                fcntl.flock(self._instance_lock_fd, fcntl.LOCK_UN)
+                os.close(self._instance_lock_fd)
+            except OSError:
+                pass
+            self._instance_lock_fd = None
         Gtk.main_quit()
 
 
 def main(argv: list[str] | None = None) -> int:
+    set_language("auto")
     parser = argparse.ArgumentParser(
-        description=f"{__app_name__} {__version__} — Barra flotante al seleccionar texto para GNOME ({__author__})"
+        description=tr(
+            "{app} {ver} — Barra flotante al seleccionar texto para GNOME ({author})",
+            "{app} {ver} — Floating text-action bar for GNOME ({author})",
+            app=__app_name__,
+            ver=__version__,
+            author=__author__,
+        )
     )
-    parser.add_argument("--version", action="store_true", help="Muestra versión y autor")
-    parser.add_argument("--about", action="store_true", help="Abre la ventana Acerca de PopupClip")
-    parser.add_argument("--summon", action="store_true", help="Invoca la barra con la selección/portapapeles actual")
-    parser.add_argument("--prefs", action="store_true", help="Abre la ventana de preferencias")
-    parser.add_argument("--quit", action="store_true", help="Detiene la instancia en ejecución")
+    parser.add_argument("--version", action="store_true", help=tr("Muestra versión y autor", "Show version and author"))
+    parser.add_argument("--about", action="store_true", help=tr("Abre la ventana Acerca de PopupClip", "Open the About PopupClip window"))
+    parser.add_argument("--summon", action="store_true", help=tr("Invoca la barra con la selección/portapapeles actual", "Summon the bar with current selection/clipboard"))
+    parser.add_argument("--prefs", action="store_true", help=tr("Abre la ventana de ajustes", "Open the Settings window"))
+    parser.add_argument("--quit", action="store_true", help=tr("Detiene la instancia en ejecución", "Stop the running instance"))
     args = parser.parse_args(argv)
 
     if args.version:
@@ -846,18 +946,29 @@ def main(argv: list[str] | None = None) -> int:
     if args.about and _send_ipc_command("about"):
         return 0
 
-    if not args.prefs and not args.summon and not args.about and _send_ipc_command("prefs"):
-        print("[PopupClip] Ya estaba ejecutándose; abriendo Preferencias.")
+    lock_fd = _acquire_instance_lock()
+    if lock_fd is None:
+        cmd = "summon" if args.summon else ("about" if args.about else "prefs")
+        _send_ipc_command(cmd)
+        print(tr("[PopupClip] Ya estaba ejecutándose.", "[PopupClip] Already running."))
         return 0
 
-    app = PopupClipApp(open_prefs_on_start=args.prefs)
+    if not args.prefs and not args.summon and not args.about and _send_ipc_command("prefs"):
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+        print(tr("[PopupClip] Ya estaba ejecutándose; abriendo Ajustes.", "[PopupClip] Already running; opening Settings."))
+        return 0
+
+    app = PopupClipApp(open_prefs_on_start=args.prefs, instance_lock_fd=lock_fd)
     _register_unix_signal(signal.SIGINT, app.quit)
     _register_unix_signal(signal.SIGTERM, app.quit)
 
     if args.about:
         GLib.idle_add(lambda: (app.open_about(), False)[1])
     if args.summon:
-        GLib.timeout_add(250, lambda: (app._monitor.summon_manually(), False)[1])
+        GLib.timeout_add(250, lambda: (app._monitor.summon_manually() if app._running else None, False)[1])
 
     Gtk.main()
     return 0

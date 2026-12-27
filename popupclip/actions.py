@@ -16,7 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from .config import ConfigManager, default_scratchpad_path
+from .appimage_setup import APPIMAGE_INJECTED_ENV_VARS, clean_appimage_env
+from .config import ConfigManager, default_scratchpad_path, xdg_cache_home
 from .i18n import get_language, tr
 from .send_worker import (
     UNO_PORT,
@@ -34,38 +35,7 @@ SEARCH_ENGINES: dict[str, dict[str, str]] = {
     "github": {"name": "GitHub", "template": "https://github.com/search?q={query}"},
 }
 
-BUILTIN_ACTIONS: dict[str, dict[str, Any]] = {
-    "search": {
-        "id": "search",
-        "label": "Buscar",
-        "icon": "edit-find-symbolic",
-        "tooltip": "Buscar texto seleccionado en la web",
-    },
-    "copy-plain": {
-        "id": "copy-plain",
-        "label": "Sin formato",
-        "icon": "edit-copy-symbolic",
-        "tooltip": "Copiar texto plano limpio al portapapeles de GNOME",
-    },
-    "translate": {
-        "id": "translate",
-        "label": "Traducir",
-        "icon": "preferences-desktop-locale-symbolic",
-        "tooltip": "Traducir instantáneamente en un panel flotante",
-    },
-    "open-link": {
-        "id": "open-link",
-        "label": "Abrir enlace",
-        "icon": "web-browser-symbolic",
-        "tooltip": "Abrir enlace, correo o ruta detectada",
-    },
-    "send-to": {
-        "id": "send-to",
-        "label": "Enviar a…",
-        "icon": "send-to-symbolic",
-        "tooltip": "Escribe el nombre de cualquier app para enviar o acumular el texto",
-    },
-}
+BUILTIN_ACTION_IDS: tuple[str, ...] = ("search", "copy-plain", "translate", "open-link", "send-to")
 
 PLACEHOLDER_RE = re.compile(r"\{(text|encoded|file)\}")
 
@@ -240,9 +210,7 @@ def match_send_targets(
 
 
 def shared_temp_dir() -> Path:
-    xdg_cache = os.environ.get("XDG_CACHE_HOME")
-    base = Path(xdg_cache) if xdg_cache else Path.home() / ".cache"
-    return base / "popupclip" / "shared"
+    return xdg_cache_home() / "popupclip" / "shared"
 
 
 def is_libreoffice_writer_target(target: SendTarget) -> bool:
@@ -271,6 +239,9 @@ class ScratchpadStore:
     def __init__(self, path: Path | None = None):
         self._path = path or default_scratchpad_path()
         self._listeners: list[Any] = []
+        self._cached_mtime_ns: int | None = None
+        self._cached_text: str = ""
+        self._cached_count: int = 0
 
     @property
     def path(self) -> Path:
@@ -287,24 +258,52 @@ class ScratchpadStore:
             except Exception:
                 pass
 
-    def read_text(self) -> str:
-        if not self._path.exists():
-            return ""
+    @staticmethod
+    def _count_snippets(content: str) -> int:
+        stripped = (content or "").strip()
+        if not stripped:
+            return 0
+        return len([p for p in stripped.split("\n\n") if p.strip()])
+
+    def _refresh_cache(self) -> None:
         try:
-            return self._path.read_text(encoding="utf-8")
+            st = self._path.stat()
+        except OSError:
+            self._cached_mtime_ns = None
+            self._cached_text = ""
+            self._cached_count = 0
+            return
+        if self._cached_mtime_ns == st.st_mtime_ns:
+            return
+        try:
+            content = self._path.read_text(encoding="utf-8")
         except Exception:
-            return ""
+            content = ""
+        self._cached_mtime_ns = st.st_mtime_ns
+        self._cached_text = content
+        self._cached_count = self._count_snippets(content)
+
+    def _update_cache(self, content: str) -> None:
+        try:
+            self._cached_mtime_ns = self._path.stat().st_mtime_ns
+        except OSError:
+            self._cached_mtime_ns = None
+        self._cached_text = content
+        self._cached_count = self._count_snippets(content)
+
+    def read_text(self) -> str:
+        self._refresh_cache()
+        return self._cached_text
 
     def write_text(self, content: str) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._path.write_text(content, encoding="utf-8")
+        self._update_cache(content)
         self._notify()
 
     def count(self) -> int:
-        content = self.read_text().strip()
-        if not content:
-            return 0
-        return len([p for p in content.split("\n\n") if p.strip()])
+        self._refresh_cache()
+        return self._cached_count
 
     def append(self, text: str) -> int:
         cleaned = (text or "").strip()
@@ -317,12 +316,14 @@ class ScratchpadStore:
         else:
             new_content = cleaned + "\n"
         self._path.write_text(new_content, encoding="utf-8")
+        self._update_cache(new_content)
         self._notify()
-        return self.count()
+        return self._cached_count
 
     def clear(self) -> None:
         if self._path.exists():
             self._path.write_text("", encoding="utf-8")
+        self._update_cache("")
         self._notify()
 
 
@@ -359,12 +360,7 @@ class ActionExecutor:
         self._cached_desktop_apps = None
 
     def _clean_env(self) -> dict[str, str]:
-        env = dict(os.environ)
-        if self._original_gdk_backend is None:
-            env.pop("GDK_BACKEND", None)
-        else:
-            env["GDK_BACKEND"] = self._original_gdk_backend
-        return env
+        return clean_appimage_env(original_gdk_backend=self._original_gdk_backend)
 
     def _create_launch_context(self, event_time: int = 0):
         from gi.repository import Gio
@@ -385,10 +381,12 @@ class ActionExecutor:
         if ctx is None:
             ctx = Gio.AppLaunchContext.new()
 
-        if self._original_gdk_backend is None:
-            ctx.unsetenv("GDK_BACKEND")
-        else:
-            ctx.setenv("GDK_BACKEND", self._original_gdk_backend)
+        cleaned = self._clean_env()
+        for var in (*APPIMAGE_INJECTED_ENV_VARS, "PYTHONPATH", "XDG_DATA_DIRS", "GDK_BACKEND"):
+            if var in cleaned:
+                ctx.setenv(var, cleaned[var])
+            else:
+                ctx.unsetenv(var)
         return ctx
 
     def _spawn_detached(self, argv: list[str], *, env: dict[str, str] | None = None) -> None:
@@ -428,7 +426,13 @@ class ActionExecutor:
             )
             out = (proc.stdout or "").strip()
             if out:
-                return json.loads(out)
+                try:
+                    return json.loads(out)
+                except json.JSONDecodeError:
+                    for line in reversed(out.splitlines()):
+                        line = line.strip()
+                        if line.startswith("{") and line.endswith("}"):
+                            return json.loads(line)
             return {"running": False, "inserted": False, "focused": False, "method": "empty", "detail": proc.stderr.strip()}
         except subprocess.TimeoutExpired:
             print(f"[PopupClip] send_worker timeout ({WORKER_TIMEOUT_SEC}s) para '{target.name}'.")
@@ -439,7 +443,7 @@ class ActionExecutor:
 
     def get_actions_for_selection(self, targets: ExtractedTargets) -> list[dict[str, Any]]:
         localized_actions = get_builtin_actions()
-        configured = self._config.get("enabled_actions", list(BUILTIN_ACTIONS.keys())) or list(BUILTIN_ACTIONS.keys())
+        configured = self._config.get("enabled_actions", list(BUILTIN_ACTION_IDS)) or list(BUILTIN_ACTION_IDS)
         has_links = bool(targets and targets.all)
         result: list[dict[str, Any]] = []
 
@@ -498,7 +502,8 @@ class ActionExecutor:
             self._scratchpad.path.write_text("", encoding="utf-8")
 
         if app_hint == "libreoffice-writer":
-            return self._launch_libreoffice_writer_with_uno(self._scratchpad.path)
+            if self._launch_libreoffice_writer_with_uno(self._scratchpad.path):
+                return True
 
         if app_hint:
             for cand in self.get_send_to_candidates():
@@ -563,6 +568,8 @@ class ActionExecutor:
         target: SendTarget,
         source_text: str,
         send_mode: str = "append",
+        *,
+        has_urls: bool | None = None,
     ) -> str:
         if target.kind == "scratchpad":
             count = self._scratchpad.count()
@@ -585,9 +592,10 @@ class ActionExecutor:
         is_browser = bool(supported & BROWSER_MIMES)
 
         if is_browser:
+            urls_present = has_urls if has_urls is not None else bool(extract_targets(source_text).urls)
             return (
                 tr("Abrir enlace en pestaña", "Open link in tab")
-                if extract_targets(source_text).urls
+                if urls_present
                 else tr("Buscar en nueva pestaña", "Search in new tab")
             )
         if "x-scheme-handler/mailto" in supported:
@@ -717,6 +725,25 @@ class ActionExecutor:
         except Exception as exc:
             print(f"[PopupClip] Warning saving recent target: {exc}")
 
+    def _try_sync_dispatch(
+        self,
+        target: SendTarget,
+        text: str,
+        *,
+        mode: str,
+        event_time: int,
+    ) -> tuple[bool, str] | None:
+        if target.kind == "scratchpad":
+            count = self._scratchpad.append(text)
+            return True, tr(
+                "Añadido a Nota de Recortes ({n} fragmentos) ✓",
+                "Added to Clippings Note ({n} snippets) ✓",
+                n=count,
+            )
+        if target.kind == "custom":
+            return self._send_custom(target, text, event_time=event_time)
+        return self._try_fast_desktop_dispatch(target, text, send_mode=mode, event_time=event_time)
+
     def send_to_target_async(
         self,
         target: SendTarget,
@@ -733,24 +760,7 @@ class ActionExecutor:
         mode = send_mode or str(self._config.get("send_to_mode", "append") or "append")
         self._safe_record_recent(target.id)
 
-        if target.kind == "scratchpad":
-            count = self._scratchpad.append(text)
-            on_done(
-                True,
-                tr(
-                    "Añadido a Nota de Recortes ({n} fragmentos) ✓",
-                    "Added to Clippings Note ({n} snippets) ✓",
-                    n=count,
-                ),
-            )
-            return
-        if target.kind == "custom":
-            ok, msg = self._send_custom(target, text, event_time=event_time)
-            on_done(ok, msg)
-            return
-
-        # Fast path for browsers, mailto, and new_file (no worker needed!)
-        fast = self._try_fast_desktop_dispatch(target, text, send_mode=mode, event_time=event_time)
+        fast = self._try_sync_dispatch(target, text, mode=mode, event_time=event_time)
         if fast is not None:
             on_done(*fast)
             return
@@ -780,17 +790,7 @@ class ActionExecutor:
         mode = send_mode or str(self._config.get("send_to_mode", "append") or "append")
         self._safe_record_recent(target.id)
 
-        if target.kind == "scratchpad":
-            count = self._scratchpad.append(text)
-            return True, tr(
-                "Añadido a Nota de Recortes ({n} fragmentos) ✓",
-                "Added to Clippings Note ({n} snippets) ✓",
-                n=count,
-            )
-        if target.kind == "custom":
-            return self._send_custom(target, text, event_time=event_time)
-
-        fast = self._try_fast_desktop_dispatch(target, text, send_mode=mode, event_time=event_time)
+        fast = self._try_sync_dispatch(target, text, mode=mode, event_time=event_time)
         if fast is not None:
             return fast
 
@@ -925,8 +925,10 @@ class ActionExecutor:
                 return
 
             # App is NOT running yet: launch ONCE!
+            appended = False
             if is_writer:
                 self._scratchpad.append(text)
+                appended = True
                 if self._launch_libreoffice_writer_with_uno(self._scratchpad.path):
                     on_done(
                         True,
@@ -940,7 +942,9 @@ class ActionExecutor:
 
             if accepts_text_doc and (app.supports_uris() or app.supports_files()):
                 try:
-                    self._scratchpad.append(text)
+                    if not appended:
+                        self._scratchpad.append(text)
+                        appended = True
                     gfile = Gio.File.new_for_path(str(self._scratchpad.path))
                     if app.supports_uris():
                         app.launch_uris([gfile.get_uri()], ctx)
@@ -1000,16 +1004,31 @@ class ActionExecutor:
         if mode == "stdin":
             try:
                 argv = interpolate_argv(target.command, text=text, encoded=encoded)
-                proc = subprocess.Popen(argv, stdin=subprocess.PIPE, env=env, start_new_session=True)
+                proc = subprocess.Popen(
+                    argv,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=env,
+                    start_new_session=True,
+                )
 
                 def _feed_stdin() -> None:
                     try:
                         if proc.stdin is not None:
                             proc.stdin.write(text.encode("utf-8"))
-                            proc.stdin.close()
-                        proc.wait()
                     except Exception:
                         pass
+                    finally:
+                        try:
+                            if proc.stdin is not None:
+                                proc.stdin.close()
+                        except Exception:
+                            pass
+                        try:
+                            proc.wait()
+                        except Exception:
+                            pass
 
                 threading.Thread(target=_feed_stdin, daemon=True).start()
                 return True, tr("Enviado a {name}", "Sent to {name}", name=target.name)

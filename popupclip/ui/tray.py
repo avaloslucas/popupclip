@@ -40,7 +40,7 @@ class TrayIndicator:
         on_check_updates: Callable[[], None],
         on_open_update_dialog: Callable[[], None],
         on_quit: Callable[[], None],
-        accessibility_just_enabled: bool = False,
+        get_a11y_just_enabled: Callable[[], bool] | None = None,
     ):
         self._config = config
         self._on_summon = on_summon
@@ -60,7 +60,8 @@ class TrayIndicator:
         self._on_check_updates = on_check_updates
         self._on_open_update_dialog = on_open_update_dialog
         self._on_quit = on_quit
-        self._a11y_just_enabled = accessibility_just_enabled
+        self._get_a11y_just_enabled = get_a11y_just_enabled
+        self._a11y_just_enabled = False
         self._destroyed = False
         self._last_menu_signature = None
         self._rebuild_idle_id = 0
@@ -105,7 +106,7 @@ class TrayIndicator:
             bool(self._config.get("trigger_on_primary", True)),
             bool(self._config.get("trigger_on_clipboard", False)),
             is_accessibility_enabled(),
-            self._a11y_just_enabled,
+            bool(self._a11y_just_enabled or (self._get_a11y_just_enabled and self._get_a11y_just_enabled())),
             (self._get_last_app() or "").strip(),
             tuple(self._config.get("excluded_apps", []) or []),
             self._get_scratchpad_count(),
@@ -123,9 +124,21 @@ class TrayIndicator:
             self._menu.remove(child)
             child.destroy()
 
-        enabled = bool(self._config.get("enabled", True))
-        trig_primary = bool(self._config.get("trigger_on_primary", True))
-        trig_clip = bool(self._config.get("trigger_on_clipboard", False))
+        (
+            _lang,
+            cur_lang_setting,
+            enabled,
+            trig_primary,
+            trig_clip,
+            a11y_enabled,
+            a11y_just,
+            last_app,
+            excluded_tuple,
+            notes_count,
+            history,
+            installed,
+            avail_ver,
+        ) = sig
 
         self._indicator.set_icon_full(
             "edit-paste-symbolic" if enabled else "action-unavailable-symbolic",
@@ -154,12 +167,12 @@ class TrayIndicator:
         self._menu.append(summon_item)
 
         # Accessibility helper / browser restart reminder
-        if not is_accessibility_enabled():
+        if not a11y_enabled:
             self._menu.append(Gtk.SeparatorMenuItem())
             a11y_item = Gtk.MenuItem(label=tr("⚠ Activar detección en navegadores", "⚠ Enable browser selection detection"))
             a11y_item.connect("activate", self._handle_enable_a11y)
             self._menu.append(a11y_item)
-        elif self._a11y_just_enabled:
+        elif a11y_just:
             note = Gtk.MenuItem(
                 label=tr(
                     "ℹ Reinicia Chrome/Firefox una vez para detectar selecciones",
@@ -183,10 +196,8 @@ class TrayIndicator:
         self._menu.append(clip_item)
 
         # One-click exclude last active app
-        last_app = (self._get_last_app() or "").strip()
         if last_app and last_app.lower() not in ("popupclip", "main.py"):
-            excluded = list(self._config.get("excluded_apps", []) or [])
-            is_ex = is_app_excluded(last_app, excluded)
+            is_ex = is_app_excluded(last_app, list(excluded_tuple))
             label = (
                 tr("Reactivar en «{app}»", "Re-enable in «{app}»", app=last_app)
                 if is_ex
@@ -199,7 +210,6 @@ class TrayIndicator:
         self._menu.append(Gtk.SeparatorMenuItem())
 
         # Scratchpad ("Recortes" / "Clippings") quick submenu
-        notes_count = self._get_scratchpad_count()
         notes_parent = Gtk.MenuItem(
             label=(
                 tr("Nota de Recortes ({n})", "Clippings Note ({n})", n=notes_count)
@@ -222,7 +232,6 @@ class TrayIndicator:
         # Recent history submenu
         history_parent = Gtk.MenuItem(label=tr("Recientes", "Recent"))
         history_menu = Gtk.Menu()
-        history = self._get_history()
         if not history:
             empty = Gtk.MenuItem(label=tr("Sin textos recientes", "No recent snippets"))
             empty.set_sensitive(False)
@@ -241,13 +250,12 @@ class TrayIndicator:
 
         self._menu.append(Gtk.SeparatorMenuItem())
 
-        avail_upd = self._get_available_update()
-        if avail_upd and avail_upd.update_available:
+        if avail_ver:
             upd_now = Gtk.MenuItem(
                 label=tr(
                     "⬆ Actualización disponible (v{v})…",
                     "⬆ Update available (v{v})…",
-                    v=avail_upd.latest_version,
+                    v=avail_ver,
                 )
             )
             upd_now.connect("activate", lambda _w: self._on_open_update_dialog())
@@ -257,7 +265,6 @@ class TrayIndicator:
         check_upd_item.connect("activate", lambda _w: self._on_check_updates())
         self._menu.append(check_upd_item)
 
-        installed = bool(self._get_is_installed())
         install_item = Gtk.MenuItem(
             label=(
                 tr("Desinstalar del sistema…", "Uninstall from system…")
@@ -270,20 +277,23 @@ class TrayIndicator:
 
         self._menu.append(Gtk.SeparatorMenuItem())
 
-        # Quick language switcher submenu (Español / English / Auto)
+        # Quick language switcher submenu (RadioMenuItem group preserves checkmark cleanly)
         lang_parent = Gtk.MenuItem(label=tr("Idioma (ES / EN)", "Language (ES / EN)"))
         lang_menu = Gtk.Menu()
-        cur_lang_setting = str(self._config.get("ui_language", "auto") or "auto")
+        radio_group = None
         for code, lbl in (
             ("auto", tr("Automático (sistema)", "Automatic (system)")),
             ("es", "Español"),
             ("en", "English"),
         ):
-            li = Gtk.CheckMenuItem(label=lbl)
+            li = Gtk.RadioMenuItem.new_with_label(radio_group, lbl)
+            radio_group = li.get_group()
             li.set_active(cur_lang_setting == code)
             li.connect(
-                "activate",
-                lambda _w, c=code: self._config.set("ui_language", c) if self._config.get("ui_language", "auto") != c else None,
+                "toggled",
+                lambda w, c=code: self._config.set("ui_language", c)
+                if w.get_active() and self._config.get("ui_language", "auto") != c
+                else None,
             )
             lang_menu.append(li)
         lang_parent.set_submenu(lang_menu)

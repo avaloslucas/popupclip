@@ -12,6 +12,7 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Callable
 
+from .appimage_setup import clean_appimage_env
 from .config import ConfigManager
 from .i18n import tr
 from .text_analyzer import guess_language, resolve_target_language
@@ -51,6 +52,8 @@ def parse_google_response(raw_json: str, target_lang: str) -> TranslationResult:
 
 def parse_libretranslate_response(raw_json: str, target_lang: str) -> TranslationResult:
     data = json.loads(raw_json)
+    if not isinstance(data, dict):
+        raise ValueError(tr("Respuesta inesperada de LibreTranslate.", "Unexpected LibreTranslate response."))
     if "error" in data:
         raise ValueError(str(data["error"]))
     if not isinstance(data.get("translatedText"), str):
@@ -62,8 +65,10 @@ def parse_libretranslate_response(raw_json: str, target_lang: str) -> Translatio
 
 def parse_deepl_response(raw_json: str, target_lang: str) -> TranslationResult:
     data = json.loads(raw_json)
+    if not isinstance(data, dict):
+        raise ValueError(tr("Respuesta inesperada de DeepL.", "Unexpected DeepL response."))
     translations = data.get("translations") or []
-    if not translations or not isinstance(translations[0].get("text"), str):
+    if not isinstance(translations, list) or not translations or not isinstance(translations[0], dict) or not isinstance(translations[0].get("text"), str):
         raise ValueError(tr("Respuesta inesperada de DeepL.", "Unexpected DeepL response."))
     first = translations[0]
     source_lang = str(first.get("detected_source_language", "auto")).lower()
@@ -71,8 +76,9 @@ def parse_deepl_response(raw_json: str, target_lang: str) -> TranslationResult:
 
 
 class Translator:
-    def __init__(self, config: ConfigManager):
+    def __init__(self, config: ConfigManager, *, original_gdk_backend: str | None = None):
         self._config = config
+        self._original_gdk_backend = original_gdk_backend
         self._request_seq = 0
         self._lock = threading.Lock()
 
@@ -94,19 +100,26 @@ class Translator:
             self._request_seq += 1
             req_id = self._request_seq
 
+        def _deliver(cb, payload) -> bool:
+            with self._lock:
+                if req_id != self._request_seq:
+                    return False
+            cb(payload)
+            return False
+
         def worker() -> None:
             try:
                 res = self.translate_sync(raw_text, explicit_target_lang=explicit_target_lang)
                 with self._lock:
                     if req_id != self._request_seq:
                         return
-                GLib.idle_add(lambda: (on_success(res), False)[1])
+                GLib.idle_add(_deliver, on_success, res)
             except Exception as exc:
                 with self._lock:
                     if req_id != self._request_seq:
                         return
                 msg = str(exc) or tr("Error al traducir.", "Translation error.")
-                GLib.idle_add(lambda: (on_error(msg), False)[1])
+                GLib.idle_add(_deliver, on_error, msg)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -160,8 +173,14 @@ class Translator:
             detail = ""
             try:
                 raw_err = err.read().decode("utf-8", errors="replace").strip()
-                parsed = json.loads(raw_err)
-                detail = str(parsed.get("error") or parsed.get("message") or raw_err)
+                try:
+                    parsed = json.loads(raw_err)
+                    if isinstance(parsed, dict):
+                        detail = str(parsed.get("error") or parsed.get("message") or raw_err)
+                    else:
+                        detail = raw_err
+                except Exception:
+                    detail = raw_err
             except Exception:
                 pass
             suffix = f": {detail[:180]}" if detail else ""
@@ -199,6 +218,14 @@ class Translator:
 
     def _translate_libre(self, text: str, target_lang: str, source_lang: str) -> TranslationResult:
         endpoint = str(self._config.get("translate_api_url", "https://libretranslate.com/translate")).strip()
+        parsed_ep = urllib.parse.urlsplit(endpoint)
+        if parsed_ep.scheme not in ("http", "https") or not parsed_ep.netloc:
+            raise ValueError(
+                tr(
+                    "URL de LibreTranslate inválida (debe comenzar con http:// o https://).",
+                    "Invalid LibreTranslate URL (must start with http:// or https://).",
+                )
+            )
         api_key = str(self._config.get("translate_api_key", "") or "").strip()
         payload = {
             "q": text,
@@ -251,6 +278,7 @@ class Translator:
             text=True,
             capture_output=True,
             timeout=REQUEST_TIMEOUT_SEC,
+            env=clean_appimage_env(original_gdk_backend=self._original_gdk_backend),
             check=False,
         )
         if proc.returncode != 0:

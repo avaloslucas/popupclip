@@ -5,6 +5,8 @@ from __future__ import annotations
 import copy
 import json
 import os
+import shutil
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -55,16 +57,27 @@ DEFAULT_CONFIG: dict[str, Any] = {
 }
 
 
+def xdg_config_home() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    return Path(xdg) if xdg else Path.home() / ".config"
+
+
+def xdg_data_home() -> Path:
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    return Path(xdg) if xdg else Path.home() / ".local" / "share"
+
+
+def xdg_cache_home() -> Path:
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    return Path(xdg) if xdg else Path.home() / ".cache"
+
+
 def default_config_path() -> Path:
-    xdg = os.environ.get("XDG_CONFIG_HOME")
-    base = Path(xdg) if xdg else Path.home() / ".config"
-    return base / "popupclip" / "config.json"
+    return xdg_config_home() / "popupclip" / "config.json"
 
 
 def default_scratchpad_path() -> Path:
-    xdg = os.environ.get("XDG_DATA_HOME")
-    base = Path(xdg) if xdg else Path.home() / ".local" / "share"
-    return base / "popupclip" / "recortes.txt"
+    return xdg_data_home() / "popupclip" / "recortes.txt"
 
 
 def is_app_excluded(app_name: str, excluded_apps: list[str] | None) -> bool:
@@ -101,8 +114,15 @@ class ConfigManager:
                 merged = copy.deepcopy(DEFAULT_CONFIG)
                 merged.update(raw)
                 migrated = False
-                if int(raw.get("config_version", 1) or 1) < 2:
-                    if int(merged.get("auto_hide_ms", 0) or 0) == 8000:
+                try:
+                    cfg_ver = int(raw.get("config_version", 1) or 1)
+                except (TypeError, ValueError):
+                    cfg_ver = 1
+                if cfg_ver < 2:
+                    try:
+                        if int(merged.get("auto_hide_ms", 0) or 0) == 8000:
+                            merged["auto_hide_ms"] = 0
+                    except (TypeError, ValueError):
                         merged["auto_hide_ms"] = 0
                     merged["config_version"] = 2
                     migrated = True
@@ -112,32 +132,57 @@ class ConfigManager:
                         self.save()
                     except Exception:
                         pass
+            else:
+                self._backup_corrupt_config()
+                self._data = copy.deepcopy(DEFAULT_CONFIG)
         except Exception:
+            self._backup_corrupt_config()
             self._data = copy.deepcopy(DEFAULT_CONFIG)
+
+    def _backup_corrupt_config(self) -> None:
+        try:
+            bak = self._path.with_suffix(".json.bak")
+            if self._path.is_file():
+                shutil.copy2(self._path, bak)
+                os.chmod(bak, 0o600)
+        except Exception:
+            pass
 
     def save(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self._path.with_suffix(".tmp")
+        tmp = self._path.with_name(f".{self._path.name}.{uuid.uuid4().hex}.tmp")
         payload = json.dumps(self._data, indent=2, ensure_ascii=False) + "\n"
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(payload)
-        os.replace(tmp, self._path)
+        try:
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                os.fchmod(fh.fileno(), 0o600)
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self._path)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     def get(self, key: str, default: Any = None) -> Any:
-        if key in self._data:
-            return self._data[key]
-        return DEFAULT_CONFIG.get(key, default)
+        val = self._data[key] if key in self._data else DEFAULT_CONFIG.get(key, default)
+        if isinstance(val, (list, dict, set)):
+            return copy.deepcopy(val)
+        return val
 
     def set(self, key: str, value: Any, *, persist: bool = True) -> None:
         old = self._data.get(key)
-        self._data[key] = value
+        stored = copy.deepcopy(value) if isinstance(value, (list, dict, set)) else value
+        self._data[key] = stored
         if persist:
             self.save()
-        if old != value:
+        if old != stored:
             for cb in list(self._listeners):
                 try:
-                    cb(key, value)
+                    cb(key, copy.deepcopy(stored) if isinstance(stored, (list, dict, set)) else stored)
                 except Exception:
                     pass
 

@@ -613,8 +613,129 @@ class TestConfigAndSecurity(unittest.TestCase):
             self.assertEqual(get_builtin_actions()["send-to"]["label"], "Enviar a…")
             self.assertEqual(get_search_engines()["wikipedia"]["name"], "Wikipedia (ES)")
             self.assertIn("es.wikipedia.org", build_search_url("gnome", "wikipedia"))
+
+            # Dynamic update status localization (QA P2)
+            from popupclip.updater import UpdateInfo, format_update_status_message
+
+            upd = UpdateInfo(
+                current_version="1.1.0",
+                latest_version="1.2.0",
+                update_available=True,
+                repo_published=True,
+                status_message="",
+                release_name="v1.2.0",
+                release_notes="",
+                release_url="https://github.com/avaloslucas/popupclip/releases",
+            )
+            set_language("en")
+            self.assertIn("New version available: v1.2.0", format_update_status_message(upd))
+            set_language("es")
+            self.assertIn("Nueva versión disponible: v1.2.0", format_update_status_message(upd))
         finally:
             set_language(prev_lang)
+
+    def test_mouse_dismiss_respects_popover_bounds_and_visibility(self):
+        import time
+        from popupclip.selection_monitor import SelectionMonitor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConfigManager(Path(tmp) / "config.json")
+            cleared: list[int] = []
+            visible = {"any": False}
+            inside_popover = {"hit": False}
+
+            mon = SelectionMonitor(
+                cfg,
+                FakeClipboard(),
+                lambda *_a: None,
+                lambda: cleared.append(1),
+                is_point_on_any_popup=lambda _x, _y: inside_popover["hit"],
+                has_any_popup_visible=lambda: visible["any"],
+            )
+            mon._last_emitted_at = time.monotonic() - 1.0
+
+            class FakeMouseEvent:
+                def __init__(self, x, y):
+                    self.type = "mouse:button:1p"
+                    self.detail1 = x
+                    self.detail2 = y
+
+            # 1) No popup visible -> must NOT fire clear
+            mon._handle_atspi_mouse_event(FakeMouseEvent(300, 300))
+            self.assertEqual(len(cleared), 0)
+
+            # 2) Popup visible & click inside popover -> must NOT fire clear
+            visible["any"] = True
+            inside_popover["hit"] = True
+            mon._handle_atspi_mouse_event(FakeMouseEvent(300, 300))
+            self.assertEqual(len(cleared), 0)
+
+            # 3) Popup visible & click outside all popups -> dismiss immediately
+            inside_popover["hit"] = False
+            mon._handle_atspi_mouse_event(FakeMouseEvent(900, 900))
+            self.assertEqual(len(cleared), 1)
+
+    def test_security_and_edge_case_regressions_v113(self):
+        from popupclip.i18n import resolve_language
+        from popupclip.send_worker import _match_atspi_app_name as worker_match
+        from popupclip.translator import Translator, parse_deepl_response, parse_libretranslate_response
+
+        # 1) Updater URL traversal, userinfo, and scheme checks
+        self.assertTrue(
+            is_trusted_github_url(
+                "https://github.com/avaloslucas/popupclip/releases/download/v1.1.3/PopupClip-1.1.3-x86_64.AppImage"
+            )
+        )
+        self.assertFalse(
+            is_trusted_github_url(
+                "https://github.com/avaloslucas/popupclip/releases/download/../../../evil/repo/releases/download/v1/x.AppImage"
+            )
+        )
+        self.assertFalse(is_trusted_github_url("https://user@github.com/avaloslucas/popupclip/releases/download/v1/x"))
+        self.assertFalse(is_trusted_github_url("http://objects.githubusercontent.com/file"))
+
+        # 2) Text analyzer: regional subtags preserved, no .sh/.so false URLs, no email inside URL
+        self.assertEqual(resolve_target_language("en", "en-GB", "zh-CN"), "zh-CN")
+        self.assertEqual(resolve_target_language("es", "pt-BR", "en-US"), "pt-BR")
+        self.assertEqual(extract_targets("install.sh").urls, [])
+        self.assertEqual(extract_targets("libc.so").urls, [])
+        auth_url = extract_targets("Visit https://user@example.com/page")
+        self.assertEqual(auth_url.urls, ["https://user@example.com/page"])
+        self.assertEqual(auth_url.emails, [])
+
+        # 3) i18n full LANGUAGE colon fallback list
+        self.assertEqual(resolve_language("auto", env={"LANGUAGE": "fr:en_US:es"}), "en")
+
+        # 4) ConfigManager deepcopy isolation & corrupt JSON backup
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg = ConfigManager(cfg_path)
+            ex = cfg.get("excluded_apps")
+            ex.append("mutated-locally")
+            self.assertNotIn("mutated-locally", cfg.get("excluded_apps"))
+
+            corrupt_path = Path(tmp) / "corrupt.json"
+            corrupt_path.write_text("{not valid json", encoding="utf-8")
+            cfg_bad = ConfigManager(corrupt_path)
+            self.assertTrue((Path(tmp) / "corrupt.json.bak").is_file())
+            self.assertTrue(cfg_bad.get("enabled"))
+
+            # 5) Translator rejects file:// scheme and non-dict JSON
+            cfg.set("translate_provider", "libretranslate")
+            cfg.set("translate_api_url", "file:///etc/passwd")
+            with self.assertRaises(ValueError):
+                Translator(cfg).translate_sync("hello", explicit_target_lang="es")
+            with self.assertRaises(ValueError):
+                parse_libretranslate_response('["not-a-dict"]', "es")
+            with self.assertRaises(ValueError):
+                parse_deepl_response('["not-a-dict"]', "es")
+
+        # 6) send_worker app matcher rejects generic path/short tokens
+        info = {"id": "org.gnome.TextEditor.desktop", "name": "Text Editor", "executable": "/usr/bin/gnome-text-editor", "raw_name": "Text Editor"}
+        self.assertFalse(worker_match("usr", info))
+        self.assertFalse(worker_match("bin", info))
+        self.assertFalse(worker_match("a", info))
+        self.assertTrue(worker_match("gnome-text-editor", info))
 
 
 class TestSequentialSendToAndUX(unittest.TestCase):

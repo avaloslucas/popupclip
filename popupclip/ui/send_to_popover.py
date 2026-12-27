@@ -15,8 +15,9 @@ from gi.repository import Gdk, GLib, Gtk, Pango
 
 from ..actions import SendTarget, match_send_targets
 from ..config import ConfigManager
-from ..i18n import tr
-from ..text_analyzer import truncate_preview
+from ..i18n import get_language, tr
+from ..positioning import is_point_inside_rects
+from ..text_analyzer import extract_targets, truncate_preview
 from .styles import clamp_to_monitor, make_transparent_window
 
 MAX_RESULTS = 8
@@ -72,6 +73,8 @@ class SendToPopover:
         self._on_close = on_close
 
         self._source_text = ""
+        self._source_has_urls = False
+        self._ui_lang = get_language()
         self._all_candidates: list[SendTarget] = []
         self._filtered: list[SendTarget] = []
         self._anchor_x = 0
@@ -81,6 +84,8 @@ class SendToPopover:
         self._activate_watchdog_id = 0
         self._activating = False
         self._updating_modes = False
+        self._destroyed = False
+        self._last_query: str | None = None
 
         self._win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
         self._win.set_title(tr("PopupClip — Enviar a otra app", "PopupClip — Send to another app"))
@@ -145,7 +150,7 @@ class SendToPopover:
             )
         )
         self._entry.get_style_context().add_class("popupclip-search")
-        self._entry.connect("search-changed", lambda _e: self._refresh_list(self._entry.get_text()))
+        self._search_changed_sig_id = self._entry.connect("search-changed", self._on_search_changed)
         self._entry.connect("activate", lambda _e: self._activate_selected())
         self._container.pack_start(self._entry, False, False, 0)
 
@@ -180,6 +185,19 @@ class SendToPopover:
             and not self._win.has_toplevel_focus()
         )
 
+    def contains_point(self, mx: int, my: int) -> bool:
+        if not self._win.get_visible():
+            return False
+        px, py = self._win.get_position()
+        alloc = self._win.get_allocation()
+        rects = [(px, py, max(1, alloc.width), max(1, alloc.height))]
+        if is_point_inside_rects(mx, my, rects, padding=14):
+            return True
+        for factor in (1.25, 1.5, 2.0, 0.8, 0.5):
+            if is_point_inside_rects(int(round(mx * factor)), int(round(my * factor)), rects, padding=14):
+                return True
+        return False
+
     def _current_mode(self) -> str:
         return str(self._config.get("send_to_mode", "append") or "append")
 
@@ -208,11 +226,26 @@ class SendToPopover:
         self.hide()
         self._on_open_scratchpad(ts)
 
+    def _on_search_changed(self, entry: Gtk.SearchEntry) -> None:
+        if self._destroyed or not self.visible:
+            return
+        query = entry.get_text()
+        if query == self._last_query:
+            return
+        self._refresh_list(query)
+
     def refresh_language(self) -> None:
+        if self._destroyed:
+            return
+        self._ui_lang = get_language()
         self._win.set_title(tr("PopupClip — Enviar a otra app", "PopupClip — Send to another app"))
         self._title_lbl.set_text(tr("Enviar a otra app", "Send to another app"))
         self._entry.set_placeholder_text(
             tr("Escribe el nombre de una app… (Enter para enviar)", "Type an app name… (Enter to send)")
+        )
+        notes_count = self._get_scratchpad_count()
+        self._open_notes_btn.set_label(
+            tr("Recortes ({n})", "Clippings ({n})", n=notes_count) if notes_count else tr("Recortes", "Clippings")
         )
         for mode_id, label, tip in _mode_pills():
             btn = self._mode_buttons.get(mode_id)
@@ -221,14 +254,18 @@ class SendToPopover:
                 btn.set_tooltip_text(tip)
 
     def show(self, source_text: str, x: int, y: int, *, event_time: int = 0) -> None:
+        if self._destroyed:
+            return
         self._cancel_timers()
         self._activating = False
         self._source_text = source_text
+        self._source_has_urls = bool(extract_targets(source_text).urls)
         self._anchor_x = x
         self._anchor_y = y
         self._all_candidates = self._get_candidates()
 
-        self.refresh_language()
+        if self._ui_lang != get_language():
+            self.refresh_language()
         preview = truncate_preview(source_text, 40)
         self._preview_label.set_text(
             tr("«{p}» · {n} car.", "“{p}” · {n} chars", p=preview, n=len(source_text.strip()))
@@ -240,7 +277,11 @@ class SendToPopover:
         )
 
         self._sync_mode_pills()
-        self._entry.set_text("")
+        self._entry.handler_block(self._search_changed_sig_id)
+        try:
+            self._entry.set_text("")
+        finally:
+            self._entry.handler_unblock(self._search_changed_sig_id)
         self._refresh_list("", reposition=False)
 
         self._container.show_all()
@@ -256,6 +297,7 @@ class SendToPopover:
         self._entry.grab_focus()
 
     def _refresh_list(self, query: str, *, reposition: bool = True) -> None:
+        self._last_query = query
         recent_ids = list(self._config.get("recent_send_targets", []) or [])
         self._filtered = match_send_targets(
             self._all_candidates,
@@ -279,7 +321,8 @@ class SendToPopover:
             self._listbox.add(empty_row)
             self._listbox.show_all()
             if reposition and self.visible:
-                self._compute_position_and_resize()
+                pos_x, pos_y = self._compute_position_and_resize()
+                self._win.move(pos_x, pos_y)
             return
 
         mode = self._current_mode()
@@ -312,7 +355,7 @@ class SendToPopover:
 
             vbox.pack_start(top_line, False, False, 0)
 
-            action_hint = self._describe_action(item, self._source_text, mode)
+            action_hint = self._describe_action(item, self._source_text, mode, has_urls=self._source_has_urls)
             sub_lbl = Gtk.Label(label=action_hint)
             sub_lbl.set_xalign(0)
             sub_lbl.set_ellipsize(Pango.EllipsizeMode.END)
@@ -330,7 +373,8 @@ class SendToPopover:
             self._scroll_to_row(first)
 
         if reposition and self.visible:
-            self._compute_position_and_resize()
+            pos_x, pos_y = self._compute_position_and_resize()
+            self._win.move(pos_x, pos_y)
 
     def _compute_position_and_resize(self) -> tuple[int, int]:
         _min_req, nat_req = self._container.get_preferred_size()
@@ -344,7 +388,7 @@ class SendToPopover:
         if vadj is None:
             return
         alloc = row.get_allocation()
-        if alloc.height <= 0:
+        if alloc.y < 0 or alloc.height <= 1:
             vadj.set_value(0)
             return
         top = alloc.y
@@ -455,5 +499,6 @@ class SendToPopover:
             self._on_close()
 
     def destroy(self) -> None:
+        self._destroyed = True
         self._cancel_timers()
         self._win.destroy()

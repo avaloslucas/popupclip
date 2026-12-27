@@ -5,12 +5,15 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
+import posixpath
 import re
 import shutil
 import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass
@@ -18,6 +21,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import __app_name__, __github_owner__, __github_repo__, __repo_url__, __version__
+from .config import xdg_cache_home
 from .i18n import tr
 from .appimage_setup import (
     APPIMAGE_NAME,
@@ -114,7 +118,15 @@ def is_newer_version(current: str, latest: str) -> bool:
     return lat > cur
 
 
-def select_appimage_asset(assets: list[dict]) -> dict | None:
+def _arch_tokens(machine: str | None = None) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    m = (machine or platform.machine() or "x86_64").strip().lower()
+    if m in ("aarch64", "arm64"):
+        return ("arm64", "aarch64"), ("x86_64", "amd64", "x64")
+    return ("x86_64", "amd64", "x64"), ("arm64", "aarch64")
+
+
+def select_appimage_asset(assets: list[dict], *, machine: str | None = None) -> dict | None:
+    good_arch, bad_arch = _arch_tokens(machine)
     scored: list[tuple[int, dict]] = []
     for asset in assets or []:
         name = str(asset.get("name", ""))
@@ -122,9 +134,9 @@ def select_appimage_asset(assets: list[dict]) -> dict | None:
         if not lower.endswith(".appimage"):
             continue
         score = 10
-        if any(tok in lower for tok in ("x86_64", "amd64", "x64")):
+        if any(tok in lower for tok in good_arch):
             score += 50
-        if any(tok in lower for tok in ("arm64", "aarch64")):
+        if any(tok in lower for tok in bad_arch):
             score -= 100
         if "popupclip" in lower:
             score += 20
@@ -134,7 +146,8 @@ def select_appimage_asset(assets: list[dict]) -> dict | None:
     return scored[0][1] if scored else None
 
 
-def select_checksum_asset(assets: list[dict], appimage_name: str) -> dict | None:
+def select_checksum_asset(assets: list[dict], appimage_name: str, *, machine: str | None = None) -> dict | None:
+    _good_arch, bad_arch = _arch_tokens(machine)
     exact = f"{appimage_name.lower()}.sha256"
     for asset in assets or []:
         if str(asset.get("name", "")).lower() == exact:
@@ -146,20 +159,25 @@ def select_checksum_asset(assets: list[dict], appimage_name: str) -> dict | None
     for asset in assets or []:
         lower = str(asset.get("name", "")).lower()
         if (lower.endswith(".sha256") or lower.endswith(".sha256sum")) and not any(
-            arch in lower for arch in ("arm64", "aarch64")
+            arch in lower for arch in bad_arch
         ):
             return asset
     return None
 
 
 def is_trusted_github_url(url: str) -> bool:
-    low = (url or "").strip()
-    expected_prefix = f"https://github.com/{__github_owner__}/{__github_repo__}/releases/download/"
-    return (
-        low.lower().startswith(expected_prefix.lower())
-        or low.startswith("https://objects.githubusercontent.com/")
-        or low.startswith("https://release-assets.githubusercontent.com/")
-    )
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme.lower() != "https" or parsed.username is not None or parsed.password is not None:
+        return False
+    host = (parsed.hostname or "").lower()
+    norm_path = posixpath.normpath(urllib.parse.unquote(parsed.path or "/"))
+    if host == "github.com":
+        expected = f"/{__github_owner__.lower()}/{__github_repo__.lower()}/releases/download/"
+        return norm_path.lower().startswith(expected)
+    return host in ("objects.githubusercontent.com", "release-assets.githubusercontent.com") and norm_path.startswith("/")
 
 
 def parse_expected_sha256(content: str, target_filename: str) -> str | None:
@@ -272,6 +290,14 @@ def check_for_updates(
             cur=current_version,
         )
 
+    raw_release_url = str(release.get("html_url") or GITHUB_RELEASES_URL).strip()
+    parsed_rel = urllib.parse.urlsplit(raw_release_url)
+    safe_release_url = (
+        raw_release_url
+        if parsed_rel.scheme.lower() == "https" and (parsed_rel.hostname or "").lower() == "github.com"
+        else GITHUB_RELEASES_URL
+    )
+
     return UpdateInfo(
         current_version=current_version,
         latest_version=latest_version,
@@ -280,7 +306,7 @@ def check_for_updates(
         status_message=status_message,
         release_name=str(release.get("name") or f"{__app_name__} {tag_name}").strip(),
         release_notes=str(release.get("body") or "").strip(),
-        release_url=str(release.get("html_url") or GITHUB_RELEASES_URL),
+        release_url=safe_release_url,
         published_at=release.get("published_at"),
         asset_name=str(asset["name"]) if asset else None,
         download_url=str(asset["browser_download_url"]) if asset else None,
@@ -290,10 +316,31 @@ def check_for_updates(
     )
 
 
+def format_update_status_message(info: UpdateInfo) -> str:
+    """Returns a dynamically localized status message for an UpdateInfo snapshot."""
+    if not info.repo_published:
+        return tr(
+            "El repositorio aún no tiene publicaciones en GitHub ({owner}/{repo}).",
+            "The repository does not have GitHub releases yet ({owner}/{repo}).",
+            owner=__github_owner__,
+            repo=__github_repo__,
+        )
+    if info.update_available:
+        return tr(
+            "Nueva versión disponible: v{lat} (actual: v{cur}).",
+            "New version available: v{lat} (current: v{cur}).",
+            lat=info.latest_version,
+            cur=info.current_version,
+        )
+    return tr(
+        "Ya tienes la última versión instalada (v{cur}).",
+        "You already have the latest version installed (v{cur}).",
+        cur=info.current_version,
+    )
+
+
 def _updates_cache_dir() -> Path:
-    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
-    base = Path(xdg) if xdg else Path.home() / ".cache"
-    return base / "popupclip" / "updates"
+    return xdg_cache_home() / "popupclip" / "updates"
 
 
 def download_and_install_update(
@@ -320,7 +367,7 @@ def download_and_install_update(
         if not info.update_available:
             raise RuntimeError(
                 tr(
-                    "Ya tenés la última versión instalada (v{cur}).",
+                    "Ya tienes la última versión instalada (v{cur}).",
                     "You already have the latest version installed (v{cur}).",
                     cur=info.current_version,
                 )
@@ -346,12 +393,15 @@ def download_and_install_update(
         if not use_appimage_setup and not is_running_as_appimage():
             raise RuntimeError(
                 tr(
-                    "No se puede actualizar automáticamente en modo código fuente; ejecutá PopupClip desde su .AppImage o descargalo desde GitHub.",
+                    "No se puede actualizar automáticamente en modo código fuente; ejecuta PopupClip desde su .AppImage o descárgalo desde GitHub.",
                     "Cannot auto-update from source mode; run PopupClip from its .AppImage or download it from GitHub.",
                 )
             )
 
-        asset_name = info.asset_name or f"PopupClip-{info.latest_version}-x86_64.AppImage"
+        raw_asset_name = info.asset_name or f"PopupClip-{info.latest_version}-x86_64.AppImage"
+        asset_name = Path(raw_asset_name).name
+        if not asset_name or asset_name in (".", ".."):
+            asset_name = f"PopupClip-{info.latest_version}-x86_64.AppImage"
         expected_size = int(info.asset_size or 0)
 
         temp_dir = _updates_cache_dir() / f"dl-{uuid.uuid4().hex}"
@@ -371,7 +421,10 @@ def download_and_install_update(
         last_emit = time.monotonic()
 
         with opener.open(req, timeout=DOWNLOAD_TIMEOUT_SEC) as resp:
-            content_len = int(resp.headers.get("Content-Length") or expected_size or 0)
+            try:
+                content_len = int(resp.headers.get("Content-Length") or expected_size or 0)
+            except (TypeError, ValueError):
+                content_len = expected_size
             with open(downloaded_path, "wb") as out:
                 while True:
                     chunk = resp.read(64 * 1024)
@@ -450,7 +503,7 @@ def download_and_install_update(
         if use_appimage_setup:
             setup_bin = resolve_appimage_setup_bin()
             if setup_bin is None:
-                raise RuntimeError("No se encontró appimage-setup.")
+                raise RuntimeError(tr("No se encontró appimage-setup.", "Could not find appimage-setup."))
             old_installed = Path(integration.installed_appimage_path) if integration.installed_appimage_path else None
             was_autostart = integration.autostart_enabled
 
@@ -465,15 +518,27 @@ def download_and_install_update(
             )
             if proc.returncode != 0:
                 detail = (proc.stderr or proc.stdout or "").strip()
-                raise RuntimeError(f"appimage-setup --install falló: {detail}")
+                raise RuntimeError(
+                    tr("appimage-setup --install falló: {err}", "appimage-setup --install failed: {err}", err=detail)
+                )
 
             updated_status = get_integration_status()
             if not updated_status.installed_appimage_path:
-                raise RuntimeError("No se encontró el .AppImage recién instalado en ~/AppImages.")
+                raise RuntimeError(
+                    tr(
+                        "No se encontró el .AppImage recién instalado en ~/AppImages.",
+                        "Could not find the newly installed .AppImage in ~/AppImages.",
+                    )
+                )
             launch_target = Path(updated_status.installed_appimage_path)
 
-            if old_installed is not None and old_installed != launch_target and old_installed.is_file():
-                old_installed.unlink(missing_ok=True)
+            if old_installed is not None and old_installed.is_file():
+                try:
+                    same_target = old_installed.resolve() == launch_target.resolve()
+                except OSError:
+                    same_target = old_installed == launch_target
+                if not same_target:
+                    old_installed.unlink(missing_ok=True)
 
             patch_desktop_wm_class(appimage_setup_desktop_path())
             if was_autostart:
@@ -488,7 +553,9 @@ def download_and_install_update(
                 os.replace(staged, current_appimage)
             except Exception as exc:
                 staged.unlink(missing_ok=True)
-                raise RuntimeError(f"No se pudo reemplazar {current_appimage}: {exc}") from exc
+                raise RuntimeError(
+                    tr("No se pudo reemplazar {path}: {err}", "Could not replace {path}: {err}", path=current_appimage, err=exc)
+                ) from exc
             launch_target = current_appimage
 
         emit("restarting", downloaded_bytes, total_bytes, tr("Reiniciando PopupClip v{v}…", "Restarting PopupClip v{v}…", v=info.latest_version))

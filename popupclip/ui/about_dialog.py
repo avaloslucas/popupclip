@@ -41,7 +41,16 @@ def find_icon_path() -> Path | None:
     return None
 
 
+_ACTIVE_ABOUT_DIALOG: Gtk.AboutDialog | None = None
+
+
 def show_about_dialog(parent: Gtk.Window | None = None, *, event_time: int = 0) -> Gtk.AboutDialog:
+    global _ACTIVE_ABOUT_DIALOG
+    if _ACTIVE_ABOUT_DIALOG is not None:
+        ts = event_time if event_time else Gtk.get_current_event_time()
+        _ACTIVE_ABOUT_DIALOG.present_with_time(ts if ts else Gdk.CURRENT_TIME)
+        return _ACTIVE_ABOUT_DIALOG
+
     dialog = Gtk.AboutDialog(transient_for=parent, modal=False)
     dialog.set_program_name(__app_name__)
     dialog.set_version(__version__)
@@ -69,6 +78,13 @@ def show_about_dialog(parent: Gtk.Window | None = None, *, event_time: int = 0) 
     else:
         dialog.set_logo_icon_name("edit-paste-symbolic")
 
+    def _clear_active(_d) -> None:
+        global _ACTIVE_ABOUT_DIALOG
+        if _ACTIVE_ABOUT_DIALOG is dialog:
+            _ACTIVE_ABOUT_DIALOG = None
+
+    _ACTIVE_ABOUT_DIALOG = dialog
+    dialog.connect("destroy", _clear_active)
     dialog.connect("response", lambda d, _resp: d.destroy())
     dialog.connect("delete-event", lambda d, _e: (d.destroy(), True)[1])
     dialog.show_all()

@@ -9,7 +9,7 @@ COMMON_TLDS = {
     "com", "org", "net", "io", "dev", "app", "ai", "co", "edu", "gov", "info",
     "me", "tv", "xyz", "gg", "es", "ar", "mx", "cl", "br", "uk", "de", "fr",
     "it", "pt", "nl", "eu", "ch", "ca", "au", "jp", "cn", "in", "ru", "pl",
-    "se", "no", "fi", "dk", "be", "at", "cz", "sh", "so", "to", "ly", "gl",
+    "se", "no", "fi", "dk", "be", "at", "cz", "to", "ly", "gl",
     "page", "site", "online", "cloud", "tech", "store", "news", "blog", "wiki",
 }
 
@@ -91,11 +91,13 @@ def extract_targets(raw_text: str) -> ExtractedTargets:
     if not text:
         return ExtractedTargets(urls, emails, paths, all_targets)
 
-    # 1. Explicit URLs
+    # 1. Explicit URLs (record matched spans so EMAIL_RE skips user@host inside URLs)
+    url_spans: list[tuple[int, int]] = []
     for match in URL_RE.finditer(text):
         raw = _strip_trailing_punctuation(match.group(1))
         if not raw:
             continue
+        url_spans.append((match.start(1), match.start(1) + len(raw)))
         normalized = f"https://{raw}" if raw.lower().startswith("www.") else raw
         if normalized not in seen:
             seen.add(normalized)
@@ -112,8 +114,11 @@ def extract_targets(raw_text: str) -> ExtractedTargets:
             urls.append(normalized)
             all_targets.append(LinkTarget("url", normalized, normalized))
 
-    # 3. Emails
+    # 3. Emails (skip matches inside already-extracted URLs like https://user@example.com)
     for match in EMAIL_RE.finditer(text):
+        ms, me = match.start(1), match.end(1)
+        if any(us <= ms and me <= ue for us, ue in url_spans):
+            continue
         email = match.group(1)
         uri = f"mailto:{email}"
         if uri not in seen:
@@ -157,10 +162,12 @@ def guess_language(raw_text: str) -> str:
 
 
 def resolve_target_language(detected_lang: str, primary: str = "es", secondary: str = "en") -> str:
-    norm_det = (detected_lang or "").lower().split("-")[0]
-    norm_pri = (primary or "es").lower().split("-")[0]
-    norm_sec = (secondary or "en").lower().split("-")[0]
+    clean_pri = (primary or "es").strip() or "es"
+    clean_sec = (secondary or "en").strip() or "en"
+    norm_det = (detected_lang or "").strip().lower().split("-")[0]
+    norm_pri = clean_pri.lower().split("-")[0]
+    norm_sec = clean_sec.lower().split("-")[0]
 
     if norm_det and norm_det == norm_pri and norm_sec and norm_sec != norm_pri:
-        return norm_sec
-    return norm_pri
+        return clean_sec
+    return clean_pri

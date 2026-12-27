@@ -16,6 +16,62 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+_ATSPIRef = None
+_GDKRef = None
+_GIORef = None
+
+
+def _get_atspi():
+    global _ATSPIRef
+    if _ATSPIRef is None:
+        import gi
+
+        gi.require_version("Atspi", "2.0")
+        from gi.repository import Atspi
+
+        _ATSPIRef = Atspi
+    return _ATSPIRef
+
+
+def _get_gdk():
+    global _GDKRef
+    if _GDKRef is None:
+        import gi
+
+        gi.require_version("Gdk", "3.0")
+        from gi.repository import Gdk
+
+        _GDKRef = Gdk
+    return _GDKRef
+
+
+def _get_gio():
+    global _GIORef
+    if _GIORef is None:
+        import gi
+
+        gi.require_version("Gio", "2.0")
+        from gi.repository import Gio, GLib
+
+        _GIORef = (Gio, GLib)
+    return _GIORef
+
+
+def primary_monitor_anchor(y_offset: int = 110, fallback: tuple[int, int] = (640, 120)) -> tuple[int, int]:
+    """Returns a predictable centered anchor near the top of the primary monitor workarea."""
+    try:
+        Gdk = _get_gdk()
+        display = Gdk.Display.get_default()
+        if display is not None:
+            mon = display.get_primary_monitor() or display.get_monitor(0)
+            if mon is not None:
+                geo = mon.get_workarea()
+                if geo.width > 0 and geo.height > 0:
+                    return int(geo.x + geo.width // 2), int(geo.y + y_offset)
+    except Exception:
+        pass
+    return fallback
+
 
 @dataclass(frozen=True)
 class SelectionAnchor:
@@ -87,7 +143,7 @@ def compute_coordinate_scale(
                 return inv, inv
         if shell_logical_w and shell_logical_w > 0 and gdk_total_w < shell_logical_w * 0.95:
             rx = gdk_total_w / float(shell_logical_w)
-            ry = gdk_total_h / float(shell_logical_h or shell_logical_w)
+            ry = (gdk_total_h / float(shell_logical_h)) if (shell_logical_h and shell_logical_h > 0) else rx
             return rx, ry
 
     # Case 2: GNOME `xwayland-native-scaling` + `scale-monitor-framebuffer`!
@@ -111,11 +167,7 @@ def compute_coordinate_scale(
 def query_gnome_shell_screen_size() -> tuple[int, int] | None:
     """Reads GNOME Shell's logical ScreenSize via org.gnome.Shell.Introspect D-Bus property."""
     try:
-        import gi
-
-        gi.require_version("Gio", "2.0")
-        from gi.repository import Gio, GLib
-
+        Gio, GLib = _get_gio()
         bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
         res = bus.call_sync(
             "org.gnome.Shell",
@@ -141,11 +193,7 @@ def query_gnome_shell_screen_size() -> tuple[int, int] | None:
 def get_gdk_screen_metrics() -> tuple[int, int, int]:
     """Returns (total_w, total_h, max_scale_factor) across all GDK monitors."""
     try:
-        import gi
-
-        gi.require_version("Gdk", "3.0")
-        from gi.repository import Gdk
-
+        Gdk = _get_gdk()
         display = Gdk.Display.get_default()
         if display is None:
             return 0, 0, 1
@@ -164,26 +212,34 @@ def get_gdk_screen_metrics() -> tuple[int, int, int]:
         return 0, 0, 1
 
 
-def _find_top_frame_rect(source: Any) -> tuple[int, int, int, int]:
-    """Walks up AT-SPI parents to find the containing window/frame SCREEN extents."""
+def _frame_screen_rect(frame: Any) -> tuple[int, int, int, int]:
+    if frame is None:
+        return 0, 0, 0, 0
     try:
-        import gi
+        Atspi = _get_atspi()
+        comp = frame.get_component_iface()
+        if comp is not None:
+            r = comp.get_extents(Atspi.CoordType.SCREEN)
+            if r and _is_sane_rect(int(r.x), int(r.y), int(r.width), int(r.height)):
+                return int(r.x), int(r.y), int(r.width), int(r.height)
+    except Exception:
+        pass
+    return 0, 0, 0, 0
 
-        gi.require_version("Atspi", "2.0")
-        from gi.repository import Atspi
 
+def _find_top_frame_rect(source: Any, *, frame: Any | None = None) -> tuple[int, int, int, int]:
+    """Reads the containing window/frame SCREEN extents (reusing `frame` when already known)."""
+    if frame is not None:
+        return _frame_screen_rect(frame)
+    try:
+        Atspi = _get_atspi()
         cur = source
         for _ in range(25):
             if cur is None:
                 break
             role = cur.get_role()
             if role in (Atspi.Role.FRAME, Atspi.Role.WINDOW, Atspi.Role.DIALOG):
-                comp = cur.get_component_iface()
-                if comp is not None:
-                    r = comp.get_extents(Atspi.CoordType.SCREEN)
-                    if r and _is_sane_rect(int(r.x), int(r.y), int(r.width), int(r.height)):
-                        return int(r.x), int(r.y), int(r.width), int(r.height)
-                break
+                return _frame_screen_rect(cur)
             cur = cur.get_parent()
     except Exception:
         pass
@@ -208,13 +264,11 @@ def extract_atspi_selection_anchor(
     end: int,
     *,
     shell_screen_size: tuple[int, int] | None = None,
+    frame: Any | None = None,
 ) -> SelectionAnchor | None:
     """Extracts and scale-calibrates the exact screen anchor of the selected text."""
     try:
-        import gi
-
-        gi.require_version("Atspi", "2.0")
-        from gi.repository import Atspi
+        Atspi = _get_atspi()
     except Exception:
         return None
 
@@ -309,7 +363,7 @@ def extract_atspi_selection_anchor(
         return None
 
     gdk_w, gdk_h, max_scale = get_gdk_screen_metrics()
-    _fx, _fy, fw, fh = _find_top_frame_rect(source)
+    _fx, _fy, fw, fh = _find_top_frame_rect(source, frame=frame)
     shell_w = shell_screen_size[0] if shell_screen_size else None
     shell_h = shell_screen_size[1] if shell_screen_size else None
 

@@ -2,6 +2,46 @@
 
 Todos los cambios relevantes de **PopupClip** (autor: Avalos Lucas Seraín `<avaloslucas@gmail.com>`) se versionan siguiendo Semantic Versioning (`MAJOR.MINOR.PATCH`).
 
+## [1.1.3] — 2026-12-26
+### Corregido (Ronda integral QA Backend + UI + Runtime C + Empaquetado)
+- **Backend y concurrencia**:
+  - Saneamiento completo de las 13 variables inyectadas por AppImage (incluyendo GTK/GIO/GI) en `ActionExecutor._create_launch_context()`, `ClipboardManager._try_wl_copy()` y `Translator._translate_cli()`.
+  - Protección contra callbacks asíncronos vencidos en `SelectionMonitor` (`_stopped` + secuencia monotónica `_ufffc_seq`), actualización automática de `ScreenSize` ante cambios de monitor/escala, ancla calibrada para `atspi_mouse` y `--summon`, omisión de llamadas AT-SPI ociosas cuando no hay popup visible y límite a selecciones masivas (`Ctrl+A`).
+  - Bloqueo exclusivo de instancia única con `fcntl.flock`, cierre seguro de descriptores IPC, `quit()` idempotente y protección anti-reentrada en el diálogo de desinstalación.
+  - `ClipboardManager` sin pérdida de callbacks `on_synced`, sin timers huérfanos, cierre garantizado de `stdin` en `wl-copy` y sin bloqueo `gtk_clipboard_store()` al salir.
+  - Endurecimiento del actualizador (`urlsplit` + `posixpath.normpath` anti-traversal, sanitización de `asset_name`, `Content-Length` seguro, comparación `.resolve()` de symlinks y detección de arquitectura del host).
+  - `ConfigManager` con guardado atómico `fchmod(0o600)` + `fsync`, respaldo `.json.bak` ante archivos corruptos y `deepcopy` en `get()`.
+  - `text_analyzer` / `translator` / `send_worker` / `i18n`: preservación de subetiquetas regionales (`zh-CN`, `pt-BR`), eliminación de falsos enlaces `.sh`/`.so` y solapamiento URL/email, validación `http(s)://` en LibreTranslate, verificación de estado `EDITABLE` y comprobación O(1) en UNO, y soporte completo de listas `LANGUAGE` separadas por `:`.
+- **Interfaz GTK3**:
+  - `PreferencesWindow`: protección `_syncing` durante destrucción/reconstrucción (evita sobrescribir idiomas), diferido de botones «Quitar» fuera de su propio `clicked`, guardado de `SpinButton` al cerrar y sincronización en vivo cuando el systray cambia ajustes.
+  - `TranslatePopover`: `Enter` respeta el botón enfocado y `Swap` limpia `_last_result` antes de retraducir; cálculo exacto con `get_preferred_height_for_width`.
+  - `SendToPopover`: reposicionamiento real tras filtrar/redimensionar, bloqueo de carrera diferida de `Gtk.SearchEntry` y scroll seguro en filas sin asignar.
+  - `ScratchpadWindow`, `UpdateDialog`, `FloatingBar`, `AboutDialog`, `TrayIndicator` y `styles`: cancelación de guardado pendiente al limpiar Recortes, sincronización de contador con el systray, guardia de descargas concurrentes y widgets destruidos, ancho máximo en toasts, ventana única *Acerca de* y aviso de accesibilidad sincronizado.
+- **Runtime C y empaquetado**:
+  - `appimage_runtime.c`: `volatile sig_atomic_t`, bloqueo de señales con `sigprocmask` alrededor de `fork()`, limpieza garantizada en `SIGINT`/`SIGTERM`/`SIGHUP`, soporte real de `--appimage-extract [patrón]`, respaldo `/usr/sbin/unsquashfs`, validación ELF64/buffers, `$TMPDIR` y `OWD`.
+  - `build-appimage.sh` / `run.sh` / `appdata.xml`: empaquetado en staging antes de limpiar `dist/`, `compileall -s` sin rutas del host, caché atómica en mismo filesystem, resolución de symlinks con `readlink -f`, permisos explícitos `755`/`644`, runtime sin `libfuse2` por defecto y metadatos AppStream (`url` + `content_rating`) válidos.
+
+## [1.1.2] — 2026-12-26
+### Optimizado
+- **Compilación y arranque acelerados en `scripts/build-appimage.sh`**:
+  - Caché del binario `appimage_runtime.c` por hash SHA-256 en `~/.cache/popupclip/build/` (evita recompilar con `gcc` cuando el runtime no cambia y mantiene limpio el repositorio).
+  - Compresión rápida SquashFS `zstd` nivel 3 (con detección automática y respaldo a `lz4` / `gzip`) que acelera tanto el empaquetado como la extracción al abrir el `.AppImage`.
+  - Parcheo directo de la firma `AI\x02` con `printf` + `dd` (sin levantar un intérprete Python adicional).
+  - Ejecución en paralelo de `gcc` y `mksquashfs` cuando el caché está frío.
+  - Precompilación de bytecode (`.pyc`) dentro del `AppDir` para acelerar el arranque de la app, con `trap` de limpieza automática de `build/`.
+
+## [1.1.1] — 2026-12-26
+### Corregido (QA)
+- **Cambio de idioma en vivo en Ajustes (`PreferencesWindow`)**: `Gtk.HeaderBar` y `Gtk.StackSwitcher` se crean una sola vez antes de realizar la ventana (evitando el rechazo de GTK3 en `set_titlebar()`), y `stack.show_all()` evita que Ajustes quede en blanco si el idioma se cambió desde el systray con la ventana oculta.
+- **`Ctrl+C` en `TranslatePopover`**: desempaquetado correcto de la tupla `(bool, start, end)` de `Gtk.Label.get_selection_bounds()`.
+- **Clic en popovers sin foco**: `_handle_atspi_mouse_event()` comprueba también la geometría de `TranslatePopover`/`SendToPopover` e ignora clics cuando no hay ningún popup visible.
+- **Sin procesos zombi con `wl-copy`**: `proc.wait()` agregado en `ClipboardManager._try_wl_copy()`.
+- **Submenú de idioma en systray**: migrado a `Gtk.RadioMenuItem` para mantener siempre la marca activa; añadidas traducciones `tr()` faltantes en `appimage_setup.py`, `updater.py` y recálculo en vivo del estado de actualización al cambiar idioma; saneamiento completo de variables de entorno AppImage al lanzar apps hijas y guardias de cierre en callbacks asíncronos.
+### Optimizado y limpiado
+- Caché en memoria con validación por `mtime_ns` en `ScratchpadStore`, caché de estado instalado en `PopupClipApp`, reutilización de firma en `TrayIndicator._do_rebuild_menu()`, `Gio.Settings` cacheado, lectura acotada (64 car.) en el poll AT-SPI de `80 ms`, consulta única de `ScreenSize`, eliminación del doble recorrido padre AT-SPI, precalculado de URLs en `SendToPopover`, `deque` O(1) en `send_worker.py` y deduplicación de helpers XDG / `primary_monitor_anchor`.
+- Eliminado código muerto: temporizador huérfano `_schedule_cleared`/`_fire_cleared`/`CLEAR_DEBOUNCE_MS`, parámetro `force` sin uso, diccionario duplicado `BUILTIN_ACTIONS`, `_any_popover_visible()`, y constantes huérfanas de `i18n.py`.
+- Regla obligatoria de post-corrección (`1. Optimizar código`, `2. Borrar código basura`, `3. QA`) registrada en `AGENTS.md`.
+
 ## [1.1.0] — 2026-12-26
 ### Añadido
 - **Interfaz bilingüe Español / Inglés en vivo** (`popupclip/i18n.py` + clave `ui_language`: `auto`, `es`, `en`): cambia al instante sin reiniciar desde **Ajustes → General → Idioma de la aplicación** o desde el menú del systray (**Idioma (ES / EN)**).

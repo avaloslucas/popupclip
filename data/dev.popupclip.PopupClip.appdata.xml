@@ -2,15 +2,24 @@
 <component type="desktop-application">
   <id>dev.popupclip.PopupClip</id>
   <name>PopupClip</name>
-  <summary>Barra flotante de acciones instantáneas al seleccionar texto en GNOME</summary>
+  <summary>Floating instant-action bar on text selection for GNOME</summary>
+  <summary xml:lang="es">Barra flotante de acciones instantáneas al seleccionar texto en GNOME</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>
+  <url type="homepage">https://github.com/avaloslucas/popupclip</url>
+  <content_rating type="oars-1.1" />
   <developer id="dev.popupclip">
     <name>Avalos Lucas Seraín</name>
   </developer>
   <update_contact>avaloslucas@gmail.com</update_contact>
   <description>
     <p>
+      PopupClip is a lightweight standalone application integrated with the GNOME systray
+      and clipboard (Wayland and XWayland compatible). Selecting text anywhere displays a
+      floating action bar for web search, plain-text copy, live translation, opening links,
+      and sequential send-to across desktop apps.
+    </p>
+    <p xml:lang="es">
       PopupClip es una aplicación ligera integrada al systray y al portapapeles de GNOME
       (compatible con Wayland y XWayland). Al seleccionar cualquier texto en pantalla aparece
       una mini barra flotante con acciones instantáneas: buscar en la web, copiar sin formato,
@@ -19,6 +28,21 @@
   </description>
   <launchable type="desktop-id">popupclip.desktop</launchable>
   <releases>
+    <release version="1.1.3" date="2026-12-26">
+      <description>
+        <p>Ronda integral de corrección de errores y endurecimiento QA: saneamiento completo de variables AppImage GTK/GIO/GI en apps hijas, protección contra callbacks asíncronos vencidos y carreras de IPC/bloqueo de instancia única, seguridad de URLs/symlinks en el actualizador, corrección de navegación con teclado y Swap en Traducción, reposicionamiento y búsqueda en Enviar a otra app, protección contra sobrescritura de configuración en Ajustes, señales race-free y extracción selectiva en el runtime C, y validación AppStream.</p>
+      </description>
+    </release>
+    <release version="1.1.2" date="2026-12-26">
+      <description>
+        <p>Optimización del proceso de compilación y arranque del AppImage: caché del runtime Type-2 por hash SHA-256 fuera del repositorio, compresión rápida SquashFS zstd (con respaldo lz4/gzip), parcheo ELF directo con dd sin invocar Python, compilación en paralelo de gcc y mksquashfs, y precompilación de bytecode (.pyc) dentro del AppDir.</p>
+      </description>
+    </release>
+    <release version="1.1.1" date="2026-12-26">
+      <description>
+        <p>Optimización general, limpieza de código muerto y correcciones QA: cambio de idioma en vivo en Ajustes sin perder HeaderBar ni quedar en blanco al reabrir, Ctrl+C operativo en el panel de Traducción, protección al clicar popovers sin foco, cierre limpio de procesos wl-copy, menú de idioma con RadioMenuItem, entorno AppImage limpio en apps hijas y optimización de caché en systray/Recortes/poll AT-SPI.</p>
+      </description>
+    </release>
     <release version="1.1.0" date="2026-12-26">
       <description>
         <p>Soporte bilingüe completo Español / Inglés (con cambio en vivo sin reiniciar y modo Automático según el idioma del sistema) disponible desde Ajustes → General y desde el menú del systray, incluyendo la barra flotante, traductor, Enviar a otra app, Nota de Recortes, notificaciones y actualizaciones.</p>
@@ -26,7 +50,7 @@
     </release>
     <release version="1.0.5" date="2026-12-26">
       <description>
-        <p>Ciclo de vida corregido tras auditoría QA: el popup permanece visible todo el tiempo mientras el texto esté seleccionado (auto_hide_ms=0 por defecto con migración automática, protección contra falsos cierres por escaneos truncados o eventos de otros nodos) y desaparece al instante al ejecutar cualquier acción, desseleccionar texto o hacer clic afuera. Ventana de Ajustes rediseñada y simplificada a 3 pestañas limpias estilo GNOME (General, Acciones y Sistema) con opciones avanzadas plegables.</p>
+        <p>Ciclo de vida corregido tras auditoría QA: el popup permanece visible todo el tiempo mientras el texto esté seleccionado y desaparece al instante al ejecutar cualquier acción, desseleccionar texto o hacer clic afuera. Ventana de Ajustes rediseñada y simplificada a 3 pestañas limpias estilo GNOME.</p>
       </description>
     </release>
     <release version="1.0.4" date="2026-12-26">
@@ -36,7 +60,7 @@
     </release>
     <release version="1.0.3" date="2026-12-26">
       <description>
-        <p>Cierre instantáneo del popup al desseleccionar texto o hacer clic fuera en Chrome, Electron y Wayland: vigilante activo ligero (90 ms solo mientras la barra está visible), detección de window:deactivate / mouse:button:1p y coincidencia startswith en eventos AT-SPI.</p>
+        <p>Cierre instantáneo del popup al desseleccionar texto o hacer clic fuera en Chrome, Electron y Wayland: vigilante activo ligero, detección de window:deactivate / mouse:button:1p y coincidencia startswith en eventos AT-SPI.</p>
       </description>
     </release>
     <release version="1.0.2" date="2026-12-26">
@@ -46,7 +70,7 @@
     </release>
     <release version="1.0.1" date="2026-12-26">
       <description>
-        <p>Correcciones de posicionamiento en GNOME Wayland con escalado fraccional y xwayland-native-scaling: calibración automática de coordenadas AT-SPI, escaneo interno de caracteres U+FFFC, herencia de ancla en selecciones multipárrafo de Chrome y eliminación del bucle de escalada hacia arriba del puntero XWayland.</p>
+        <p>Correcciones de posicionamiento en GNOME Wayland con escalado fraccional y xwayland-native-scaling.</p>
       </description>
     </release>
     <release version="1.0.0" date="2026-12-26">

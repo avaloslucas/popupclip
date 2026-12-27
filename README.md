@@ -1,13 +1,14 @@
-# PopupClip (v1.1.0)
+# PopupClip (v1.1.3)
 
 Mini barra flotante nativa para **Linux / GNOME (Wayland + XWayland)** integrada al *system tray* (`AyatanaAppIndicator3`) y al portapapeles de GNOME, sin necesidad de `gnome-extensions`. Al seleccionar texto en cualquier ventana, aparece junto al cursor una barra flotante sin robar foco con acciones instantáneas.
 
-📦 **Descargar `.AppImage` para Linux:** [Último Release (v1.1.0)](https://github.com/avaloslucas/popupclip/releases/latest)
+📦 **Descargar `.AppImage` para Linux:** [Último Release (v1.1.3)](https://github.com/avaloslucas/popupclip/releases/latest)
 
-## Novedades de la última versión (v1.1.0)
+## Novedades de la última versión (v1.1.3)
 
-- **Interfaz bilingüe Español / Inglés en vivo (`popupclip/i18n.py`):** selector de idioma (`auto`, `es`, `en`) con cambio instantáneo sin reiniciar desde **Ajustes → General → Idioma de la aplicación** o el menú del **systray** (**Idioma (ES / EN)**).
-- **Traducción integral de toda la app:** barra flotante, panel de Traducción, *Enviar a otra app*, *Nota de Recortes*, *Ajustes*, *Acerca de*, actualizador, notificaciones, mensajes de estado y motor Wikipedia (`es.wikipedia.org` / `en.wikipedia.org`). Ver historial completo en [CHANGELOG.md](CHANGELOG.md).
+- **Ronda integral de QA en backend, concurrencia y seguridad:** saneamiento de las 13 variables de entorno de AppImage al lanzar apps/CLI, bloqueo exclusivo de instancia única (`fcntl.flock`), guardado atómico `0600` + `fsync` + `.json.bak` en `ConfigManager`, protección contra callbacks vencidos en `SelectionMonitor` y endurecimiento del actualizador anti *path-traversal* con detección de arquitectura.
+- **Estabilidad y pulido en GTK3 (incluye `v1.1.1`):** cambio de idioma en vivo sin reiniciar corregido en `PreferencesWindow`, sincronización con el systray, reposicionamiento exacto en `TranslatePopover` y `SendToPopover`, guardia de descargas concurrentes en `UpdateDialog` y ventana única *Acerca de*.
+- **Runtime C y empaquetado acelerados (incluye `v1.1.2`):** `appimage_runtime.c` endurecido (`sigprocmask`, limpieza garantizada en señales y soporte `--appimage-extract [patrón]`), compresión rápida SquashFS `zstd`, bytecode `.pyc` precompilado y caché del runtime por SHA-256. Ver historial completo en [CHANGELOG.md](CHANGELOG.md).
 
 ## Características principales
 
@@ -17,11 +18,11 @@ Mini barra flotante nativa para **Linux / GNOME (Wayland + XWayland)** integrada
 
 ## Instalación rápida (Linux `.AppImage`)
 
-1. Descargá `PopupClip-1.1.0-x86_64.AppImage` desde la sección [Releases](https://github.com/avaloslucas/popupclip/releases).
+1. Descargá `PopupClip-1.1.3-x86_64.AppImage` desde la sección [Releases](https://github.com/avaloslucas/popupclip/releases).
 2. Dale permisos de ejecución y ejecutalo:
    ```bash
-   chmod +x PopupClip-1.1.0-x86_64.AppImage
-   ./PopupClip-1.1.0-x86_64.AppImage
+   chmod +x PopupClip-1.1.3-x86_64.AppImage
+   ./PopupClip-1.1.3-x86_64.AppImage
    ```
 3. Desde **Preferencias → General** o el menú del **systray**, pulsá **Instalar en el sistema** para integrarlo al menú de GNOME y al inicio automático mediante [appimage-setup](https://github.com/avaloslucas/appimage-setup).
 

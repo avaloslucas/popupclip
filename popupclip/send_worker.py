@@ -9,6 +9,7 @@ Running UNO and AT-SPI tree traversal in a dedicated child process with a hard t
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import os
 import sys
@@ -17,16 +18,20 @@ from typing import Any
 UNO_PORT = 2002
 
 
+_GENERIC_MATCH_TOKENS = frozenset({"usr", "bin", "org", "gnome", "app", "com", "net", "flatpak", "snap"})
+
+
 def _match_atspi_app_name(app_name: str, target_info: dict[str, Any]) -> bool:
     norm_atspi = (app_name or "").strip().lower()
-    if not norm_atspi or norm_atspi in ("popupclip", "main.py", "gnome-shell"):
+    if len(norm_atspi) < 3 or norm_atspi in ("popupclip", "main.py", "gnome-shell") or norm_atspi in _GENERIC_MATCH_TOKENS:
         return False
 
+    exe_raw = str(target_info.get("executable", "")).strip().lower()
+    exe_base = os.path.basename(exe_raw) if exe_raw else ""
     candidates = {
         str(target_info.get("name", "")).strip().lower(),
         str(target_info.get("id", "")).replace(".desktop", "").strip().lower(),
-        str(target_info.get("executable", "")).strip().lower(),
-        os.path.basename(str(target_info.get("executable", "")).strip().lower()),
+        exe_base,
         str(target_info.get("raw_name", "")).strip().lower(),
     }
 
@@ -45,7 +50,7 @@ def _match_atspi_app_name(app_name: str, target_info: dict[str, Any]) -> bool:
         candidates.update({"bijiben", "gnome-notes", "notes", "notas"})
 
     for cand in candidates:
-        if not cand or len(cand) < 3:
+        if not cand or len(cand) < 3 or cand in _GENERIC_MATCH_TOKENS:
             continue
         if cand == norm_atspi or cand in norm_atspi or norm_atspi in cand:
             return True
@@ -53,6 +58,9 @@ def _match_atspi_app_name(app_name: str, target_info: dict[str, Any]) -> bool:
 
 
 def _try_append_libreoffice_uno(text: str, port: int = UNO_PORT) -> tuple[bool, str]:
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False, "empty-text"
     try:
         import uno
         from com.sun.star.text.ControlCharacter import PARAGRAPH_BREAK
@@ -83,12 +91,13 @@ def _try_append_libreoffice_uno(text: str, port: int = UNO_PORT) -> tuple[bool, 
             return False, "no-writer-doc"
 
         doc_text = doc.getText()
+        start_cur = doc_text.createTextCursorByRange(doc_text.getStart())
+        has_content = bool(start_cur.goRight(1, False))
         cursor = doc_text.createTextCursorByRange(doc_text.getEnd())
-        existing = doc_text.getString() or ""
-        if existing.strip():
+        if has_content:
             doc_text.insertControlCharacter(cursor, PARAGRAPH_BREAK, False)
             doc_text.insertControlCharacter(cursor, PARAGRAPH_BREAK, False)
-        doc_text.insertString(cursor, text.strip(), False)
+        doc_text.insertString(cursor, cleaned, False)
         return True, "uno-ok"
     except Exception as exc:
         return False, f"uno-err:{exc}"
@@ -126,12 +135,12 @@ def _find_document_editable_in_tree(app_node, max_nodes: int = 450):
         Atspi.Role.DOCUMENT_WEB,
     }
 
-    queue = [app_node]
+    queue = deque([app_node])
     visited = 0
     best_text_fallback = None
 
     while queue and visited < max_nodes:
-        cur = queue.pop(0)
+        cur = queue.popleft()
         visited += 1
         try:
             role = cur.get_role()
@@ -148,6 +157,9 @@ def _find_document_editable_in_tree(app_node, max_nodes: int = 450):
                     for idx in range(n_children - 1, max(-1, n_children - 15), -1):
                         child = cur.get_child_at_index(idx)
                         if child is None:
+                            continue
+                        child_states = child.get_state_set()
+                        if child_states is not None and not child_states.contains(Atspi.StateType.EDITABLE):
                             continue
                         ed = child.get_editable_text_iface()
                         if ed is not None:

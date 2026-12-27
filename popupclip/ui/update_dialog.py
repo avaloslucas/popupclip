@@ -74,6 +74,7 @@ class UpdateDialog(Gtk.Window):
         self._on_update_installed = on_update_installed
         self._original_gdk_backend = original_gdk_backend
         self._busy = False
+        self._destroyed = False
 
         if parent is not None:
             self.set_transient_for(parent)
@@ -82,6 +83,7 @@ class UpdateDialog(Gtk.Window):
         self.set_icon_name("software-update-available-symbolic")
         self.connect("delete-event", self._on_delete)
         self.connect("key-press-event", self._on_key_press)
+        self.connect("destroy", lambda _w: setattr(self, "_destroyed", True))
 
         vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         vbox.set_margin_top(16)
@@ -165,6 +167,10 @@ class UpdateDialog(Gtk.Window):
         vbox.pack_start(footer, False, False, 0)
         self.add(vbox)
 
+    @property
+    def busy(self) -> bool:
+        return self._busy
+
     def _on_delete(self, _w, _e) -> bool:
         if self._busy:
             return True
@@ -193,6 +199,8 @@ class UpdateDialog(Gtk.Window):
 
         def on_progress(prog: UpdateProgress) -> None:
             def _ui() -> bool:
+                if self._destroyed:
+                    return GLib.SOURCE_REMOVE
                 self._status_lbl.set_text(prog.message)
                 if prog.total_bytes > 0:
                     self._progress.set_fraction(max(0.0, min(1.0, prog.percentage / 100.0)))
@@ -219,11 +227,15 @@ class UpdateDialog(Gtk.Window):
 
     def _finish_success(self, target_path: Path) -> None:
         self._busy = False
+        if self._destroyed:
+            return
         self.destroy()
         self._on_update_installed(target_path)
 
     def _finish_error(self, message: str) -> None:
         self._busy = False
+        if self._destroyed:
+            return
         self._update_btn.set_sensitive(True)
         self._later_btn.set_sensitive(True)
         self._progress.hide()

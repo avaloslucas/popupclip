@@ -268,15 +268,16 @@ def install_css() -> None:
     global _CSS_INSTALLED
     if _CSS_INSTALLED:
         return
+    screen = Gdk.Screen.get_default()
+    if screen is None:
+        return
     provider = Gtk.CssProvider()
     provider.load_from_data(POPUPCLIP_CSS)
-    screen = Gdk.Screen.get_default()
-    if screen is not None:
-        Gtk.StyleContext.add_provider_for_screen(
-            screen,
-            provider,
-            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
-        )
+    Gtk.StyleContext.add_provider_for_screen(
+        screen,
+        provider,
+        Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+    )
     _CSS_INSTALLED = True
 
 

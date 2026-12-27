@@ -15,20 +15,24 @@ gi.require_version("GLib", "2.0")
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, GLib, Gtk
 
+from .appimage_setup import clean_appimage_env
 from .config import ConfigManager
 from .text_analyzer import clean_plain_text
 
 
 class ClipboardManager:
-    def __init__(self, config: ConfigManager):
+    def __init__(self, config: ConfigManager, *, original_gdk_backend: str | None = None):
         self._config = config
+        self._original_gdk_backend = original_gdk_backend
         self._clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
         self._primary = Gtk.Clipboard.get(Gdk.SELECTION_PRIMARY)
 
         self._ignore_own_write_until: float = 0.0
         self._last_written_text: str = ""
+        self._last_write_via_wl_copy: bool = False
         self._history: list[str] = []
         self._wl_copy_path = shutil.which("wl-copy")
+        self._destroyed = False
 
         # Tiny 1x1 transparent focusable helper used ONLY when writing to XWayland
         # clipboard from an unfocused popup (when wl-copy isn't installed), so Mutter
@@ -44,6 +48,8 @@ class ClipboardManager:
         self._helper_commit_id = 0
         self._helper_hide_id = 0
         self._helper_watchdog_id = 0
+        self._pending_helper_cb: Callable[[], None] | None = None
+        self._notify_timer_ids: set[int] = set()
 
     @property
     def clipboard_widget(self) -> Gtk.Clipboard:
@@ -73,7 +79,6 @@ class ClipboardManager:
         raw_text: str,
         *,
         event_time: int | None = None,
-        has_focus: bool = False,
         on_synced: Callable[[], None] | None = None,
     ) -> str:
         cleaned = clean_plain_text(
@@ -81,7 +86,7 @@ class ClipboardManager:
             trim=bool(self._config.get("trim_whitespace_on_copy", True)),
             strip_newlines=bool(self._config.get("strip_newlines_on_copy", False)),
         )
-        self.write_clipboard(cleaned, event_time=event_time, has_focus=has_focus, on_synced=on_synced)
+        self.write_clipboard(cleaned, event_time=event_time, on_synced=on_synced)
         return cleaned
 
     def _try_wl_copy(self, text: str) -> bool:
@@ -94,30 +99,59 @@ class ClipboardManager:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
+                env=clean_appimage_env(original_gdk_backend=self._original_gdk_backend),
             )
 
             def _feed() -> None:
                 try:
                     if proc.stdin is not None:
                         proc.stdin.write(text.encode("utf-8"))
-                        proc.stdin.close()
                 except Exception:
                     pass
+                finally:
+                    try:
+                        if proc.stdin is not None:
+                            proc.stdin.close()
+                    except Exception:
+                        pass
+                    try:
+                        proc.wait()
+                    except Exception:
+                        pass
 
             threading.Thread(target=_feed, daemon=True).start()
             return True
         except Exception:
             return False
 
-    def _cancel_helper_timers(self) -> None:
+    def _cancel_helper_timers(self, *, flush_pending_cb: bool = False) -> None:
         for attr in ("_helper_commit_id", "_helper_hide_id", "_helper_watchdog_id"):
             tid = getattr(self, attr, 0)
             if tid:
                 GLib.source_remove(tid)
                 setattr(self, attr, 0)
+        pending = self._pending_helper_cb
+        self._pending_helper_cb = None
+        if flush_pending_cb and pending is not None and not self._destroyed:
+            self._safe_notify(pending)
+
+    def _schedule_notify(self, delay_ms: int, cb: Callable[[], None]) -> None:
+        if self._destroyed:
+            return
+        holder: dict[str, int] = {"id": 0}
+
+        def _fire() -> bool:
+            self._notify_timer_ids.discard(holder["id"])
+            if not self._destroyed:
+                self._safe_notify(cb)
+            return GLib.SOURCE_REMOVE
+
+        tid = GLib.timeout_add(delay_ms, _fire)
+        holder["id"] = tid
+        self._notify_timer_ids.add(tid)
 
     def _safe_notify(self, cb: Callable[[], None] | None) -> None:
-        if cb is None:
+        if cb is None or self._destroyed:
             return
         try:
             cb()
@@ -129,10 +163,11 @@ class ClipboardManager:
         text: str,
         *,
         event_time: int | None = None,
-        has_focus: bool = False,
         on_synced: Callable[[], None] | None = None,
     ) -> None:
         """Writes plain UTF-8 text to GNOME clipboard without nested gtk_main() store loops."""
+        if self._destroyed:
+            return
         if not isinstance(text, str):
             self._safe_notify(on_synced)
             return
@@ -142,24 +177,25 @@ class ClipboardManager:
         self.record_history(text)
 
         wl_copy_ok = self._try_wl_copy(text)
-        # Verify real GTK focus instead of blindly trusting has_focus=True under Wayland focus-stealing rules
+        self._last_write_via_wl_copy = wl_copy_ok
         genuinely_focused = self.has_active_toplevel_focus()
 
         if wl_copy_ok:
             # wl-copy already bridges natively to Wayland + XWayland; also set X11 silently without store()
             self._commit_x11_clipboard(text)
             if on_synced:
-                GLib.timeout_add(25, lambda: (self._safe_notify(on_synced), GLib.SOURCE_REMOVE)[1])
+                self._schedule_notify(25, on_synced)
             return
 
-        if genuinely_focused or (has_focus and self._any_popover_visible()):
+        if genuinely_focused:
             self._commit_x11_clipboard(text)
             if on_synced:
-                GLib.timeout_add(55, lambda: (self._safe_notify(on_synced), GLib.SOURCE_REMOVE)[1])
+                self._schedule_notify(55, on_synced)
             return
 
         # Briefly acquire XWayland focus via invisible 1x1 helper so Mutter syncs X11 -> Wayland
-        self._cancel_helper_timers()
+        self._cancel_helper_timers(flush_pending_cb=True)
+        self._pending_helper_cb = on_synced
         ts = event_time if event_time else Gtk.get_current_event_time()
         self._focus_helper.show()
         self._focus_helper.present_with_time(ts if ts else Gdk.CURRENT_TIME)
@@ -169,21 +205,15 @@ class ClipboardManager:
 
         def commit_after_focus() -> bool:
             self._helper_commit_id = 0
+            if self._destroyed:
+                return GLib.SOURCE_REMOVE
             try:
                 self._commit_x11_clipboard(text)
             finally:
-                self._helper_hide_id = GLib.timeout_add(65, self._hide_helper_and_notify, on_synced)
+                self._helper_hide_id = GLib.timeout_add(65, self._hide_helper_and_notify)
             return GLib.SOURCE_REMOVE
 
         self._helper_commit_id = GLib.timeout_add(25, commit_after_focus)
-
-    def _any_popover_visible(self) -> bool:
-        for win in Gtk.Window.list_toplevels():
-            if win is self._focus_helper:
-                continue
-            if win.get_visible() and win.get_type_hint() == Gdk.WindowTypeHint.DIALOG:
-                return True
-        return False
 
     def _commit_x11_clipboard(self, text: str) -> None:
         # IMPORTANT: Do NOT call self._clipboard.store() here!
@@ -199,17 +229,24 @@ class ClipboardManager:
 
     def _force_hide_helper(self) -> bool:
         self._helper_watchdog_id = 0
-        if self._focus_helper.get_visible():
+        if not self._destroyed and self._focus_helper.get_visible():
             self._focus_helper.hide()
+        cb = self._pending_helper_cb
+        self._pending_helper_cb = None
+        if cb is not None and not self._destroyed:
+            self._safe_notify(cb)
         return GLib.SOURCE_REMOVE
 
-    def _hide_helper_and_notify(self, on_synced: Callable[[], None] | None) -> bool:
+    def _hide_helper_and_notify(self) -> bool:
         self._helper_hide_id = 0
         if self._helper_watchdog_id:
             GLib.source_remove(self._helper_watchdog_id)
             self._helper_watchdog_id = 0
-        self._focus_helper.hide()
-        self._safe_notify(on_synced)
+        if not self._destroyed:
+            self._focus_helper.hide()
+        cb = self._pending_helper_cb
+        self._pending_helper_cb = None
+        self._safe_notify(cb)
         return GLib.SOURCE_REMOVE
 
     def is_own_recent_write(self, text: str) -> bool:
@@ -232,10 +269,9 @@ class ClipboardManager:
         self._history.clear()
 
     def destroy(self) -> None:
-        self._cancel_helper_timers()
-        try:
-            if self._last_written_text:
-                self._clipboard.store()
-        except Exception:
-            pass
+        self._destroyed = True
+        self._cancel_helper_timers(flush_pending_cb=False)
+        for tid in list(self._notify_timer_ids):
+            GLib.source_remove(tid)
+        self._notify_timer_ids.clear()
         self._focus_helper.destroy()

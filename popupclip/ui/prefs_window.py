@@ -14,8 +14,8 @@ gi.require_version("Pango", "1.0")
 from gi.repository import Gdk, GLib, Gtk, Pango
 
 from .. import __app_name__, __repo_url__, __version__
-from ..actions import BUILTIN_ACTIONS, get_builtin_actions, get_search_engines
-from ..appimage_setup import get_integration_status
+from ..actions import BUILTIN_ACTION_IDS, get_builtin_actions, get_search_engines
+from ..appimage_setup import AppImageIntegrationStatus, get_integration_status
 from ..config import ConfigManager
 from ..i18n import tr
 from ..selection_monitor import enable_accessibility, is_accessibility_enabled
@@ -73,9 +73,11 @@ class PreferencesWindow(Gtk.Window):
         self._is_install_busy = is_install_busy
 
         self._syncing = False
+        self._destroyed = False
         self._entry_timers: dict[str, tuple[int, str]] = {}
+        self._spin_buttons: list[Gtk.SpinButton] = []
         self._refresh_callbacks: list[Callable[[], None]] = []
-        self._system_refresh_callbacks: list[Callable[[], None]] = []
+        self._system_refresh_callbacks: list[Callable[[AppImageIntegrationStatus], None]] = []
         self._stack: Gtk.Stack | None = None
 
         self.set_default_size(540, 520)
@@ -84,20 +86,44 @@ class PreferencesWindow(Gtk.Window):
         self.connect("delete-event", self._on_delete)
         self.connect("key-press-event", self._on_key_press)
         self.connect("show", lambda _w: self.sync_from_config())
+        self.connect("destroy", self._on_destroy)
+
+        # Create HeaderBar ONCE before window realization (GTK3 rejects set_titlebar() after realize!)
+        self._switcher = Gtk.StackSwitcher()
+        self._header = Gtk.HeaderBar()
+        self._header.set_show_close_button(True)
+        self._header.set_custom_title(self._switcher)
+
+        self._about_btn = Gtk.Button()
+        self._about_btn.set_image(Gtk.Image.new_from_icon_name("help-about-symbolic", Gtk.IconSize.BUTTON))
+        self._about_btn.connect("clicked", lambda _b: show_about_dialog(parent=self))
+        self._header.pack_end(self._about_btn)
+        self.set_titlebar(self._header)
 
         self._build_ui(active_tab="general")
 
     def _build_ui(self, *, active_tab: str = "general") -> None:
+        if self._destroyed:
+            return
         self._flush_pending_entries()
         self._refresh_callbacks.clear()
         self._system_refresh_callbacks.clear()
+        self._spin_buttons.clear()
 
         old_child = self.get_child()
         if old_child is not None:
-            self.remove(old_child)
-            old_child.destroy()
+            # Keep _syncing=True while destroying child ComboBoxText/Entry widgets so Gtk.Entry
+            # clear signals cannot overwrite saved config keys (e.g. translate languages)!
+            self._syncing = True
+            try:
+                self._switcher.set_stack(None)
+                self.remove(old_child)
+                old_child.destroy()
+            finally:
+                self._syncing = False
 
         self.set_title(tr("Ajustes de PopupClip", "PopupClip Settings"))
+        self._about_btn.set_tooltip_text(tr("Acerca de {app}", "About {app}", app=__app_name__))
 
         stack = Gtk.Stack()
         stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
@@ -107,23 +133,11 @@ class PreferencesWindow(Gtk.Window):
         stack.add_titled(self._build_system_tab(), "system", tr("Sistema", "System"))
         self._stack = stack
 
-        switcher = Gtk.StackSwitcher()
-        switcher.set_stack(stack)
-
-        header = Gtk.HeaderBar()
-        header.set_show_close_button(True)
-        header.set_custom_title(switcher)
-
-        about_btn = Gtk.Button()
-        about_btn.set_image(Gtk.Image.new_from_icon_name("help-about-symbolic", Gtk.IconSize.BUTTON))
-        about_btn.set_tooltip_text(tr("Acerca de {app}", "About {app}", app=__app_name__))
-        about_btn.connect("clicked", lambda _b: show_about_dialog(parent=self))
-        header.pack_end(about_btn)
-
-        self.set_titlebar(header)
         self.add(stack)
-        if self.get_visible():
-            self.show_all()
+        # Always show_all() the new stack so reopening a hidden window after a tray language switch is never blank!
+        stack.show_all()
+        self._switcher.set_stack(stack)
+        self._switcher.show_all()
         stack.set_visible_child_name(active_tab)
         self.sync_from_config()
 
@@ -137,20 +151,40 @@ class PreferencesWindow(Gtk.Window):
         try:
             for cb in self._refresh_callbacks:
                 cb()
+            status = get_integration_status()
             for cb in self._system_refresh_callbacks:
-                cb()
+                cb(status)
         finally:
             self._syncing = False
 
     def refresh_system_status(self) -> None:
         self._syncing = True
         try:
+            status = get_integration_status()
             for cb in self._system_refresh_callbacks:
-                cb()
+                cb(status)
         finally:
             self._syncing = False
 
+    def _cancel_entry_timers(self) -> None:
+        for key, (timer_id, _pending_text) in list(self._entry_timers.items()):
+            GLib.source_remove(timer_id)
+            self._entry_timers.pop(key, None)
+
+    def _on_destroy(self, _w) -> None:
+        self._destroyed = True
+        self._syncing = True
+        self._cancel_entry_timers()
+
     def _flush_pending_entries(self) -> None:
+        if self._destroyed:
+            self._cancel_entry_timers()
+            return
+        for spin in list(self._spin_buttons):
+            try:
+                spin.update()
+            except Exception:
+                pass
         for key, (timer_id, pending_text) in list(self._entry_timers.items()):
             GLib.source_remove(timer_id)
             self._entry_timers.pop(key, None)
@@ -163,7 +197,11 @@ class PreferencesWindow(Gtk.Window):
 
     def flush_and_destroy(self) -> None:
         self._flush_pending_entries()
-        self.destroy()
+        self._syncing = True
+        try:
+            self.destroy()
+        finally:
+            self._syncing = False
 
     def _on_key_press(self, _w, event) -> bool:
         if event.keyval == Gdk.KEY_Escape:
@@ -270,6 +308,7 @@ class PreferencesWindow(Gtk.Window):
                 self._config.set(key, w.get_value_as_int() * scale)
 
         spin.connect("value-changed", on_changed)
+        self._spin_buttons.append(spin)
         self._refresh_callbacks.append(
             lambda w=spin, k=key, lo=lower, sc=scale: w.set_value(int(self._config.get(k, lo * sc) or 0) / sc)
         )
@@ -284,11 +323,12 @@ class PreferencesWindow(Gtk.Window):
 
         def commit(text: str) -> bool:
             self._entry_timers.pop(key, None)
-            self._config.set(key, text)
+            if not self._destroyed:
+                self._config.set(key, text)
             return GLib.SOURCE_REMOVE
 
         def on_changed(w) -> None:
-            if self._syncing:
+            if self._syncing or self._destroyed:
                 return
             old = self._entry_timers.pop(key, None)
             if old:
@@ -321,11 +361,12 @@ class PreferencesWindow(Gtk.Window):
 
         def commit(code: str) -> bool:
             self._entry_timers.pop(key, None)
-            self._config.set(key, code)
+            if not self._destroyed:
+                self._config.set(key, code)
             return GLib.SOURCE_REMOVE
 
         def on_changed(_w) -> None:
-            if self._syncing:
+            if self._syncing or self._destroyed:
                 return
             active_id = combo.get_active_id()
             if active_id:
@@ -477,7 +518,7 @@ class PreferencesWindow(Gtk.Window):
                 self._on_autostart_toggled(active)
 
         autostart_sw.connect("notify::active", on_autostart_active)
-        self._system_refresh_callbacks.append(lambda: autostart_sw.set_active(get_integration_status().autostart_enabled))
+        self._system_refresh_callbacks.append(lambda st: autostart_sw.set_active(st.autostart_enabled))
         self._add_row(start_grid, 0, tr("Iniciar al encender el equipo", "Start automatically at login"), autostart_sw)
 
         # Opciones avanzadas (collapsed by default)
@@ -548,24 +589,24 @@ class PreferencesWindow(Gtk.Window):
         def toggle_action(aid: str, active: bool) -> None:
             if self._syncing:
                 return
-            cur = set(self._config.get("enabled_actions", list(BUILTIN_ACTIONS.keys())) or [])
+            cur = set(self._config.get("enabled_actions", list(BUILTIN_ACTION_IDS)) or [])
             if active:
                 cur.add(aid)
             else:
                 cur.discard(aid)
-            ordered = [k for k in BUILTIN_ACTIONS.keys() if k in cur]
+            ordered = [k for k in BUILTIN_ACTION_IDS if k in cur]
             self._config.set("enabled_actions", ordered)
 
         r = 0
         for aid, info in get_builtin_actions().items():
             sw = Gtk.Switch()
-            sw.set_active(aid in (self._config.get("enabled_actions", list(BUILTIN_ACTIONS.keys())) or []))
+            sw.set_active(aid in (self._config.get("enabled_actions", list(BUILTIN_ACTION_IDS)) or []))
             sw.set_halign(Gtk.Align.END)
             sw.set_valign(Gtk.Align.CENTER)
             sw.connect("notify::active", lambda w, _p, x=aid: toggle_action(x, w.get_active()))
             self._refresh_callbacks.append(
                 lambda w=sw, x=aid: w.set_active(
-                    x in (self._config.get("enabled_actions", list(BUILTIN_ACTIONS.keys())) or [])
+                    x in (self._config.get("enabled_actions", list(BUILTIN_ACTION_IDS)) or [])
                 )
             )
             r, _ = self._add_row(btn_grid, r, info["label"], sw, icon_name=info.get("icon"))
@@ -768,9 +809,9 @@ class PreferencesWindow(Gtk.Window):
             if 0 <= index < len(targets):
                 targets.pop(index)
                 self._config.set("send_to_targets", targets)
-                rebuild_targets()
+                # Defer rebuild off the button's own 'clicked' signal handler
+                GLib.idle_add(lambda: (rebuild_targets() if not self._destroyed and targets_box.get_parent() is not None else None, False)[1])
 
-        rebuild_targets()
         self._refresh_callbacks.append(rebuild_targets)
         custom_outer.pack_start(targets_box, False, False, 0)
 
@@ -872,9 +913,9 @@ class PreferencesWindow(Gtk.Window):
         def remove_app(name: str) -> None:
             apps = [a for a in (self._config.get("excluded_apps", []) or []) if a != name]
             self._config.set("excluded_apps", apps)
-            rebuild_exclusions()
+            # Defer rebuild off the button's own 'clicked' signal handler
+            GLib.idle_add(lambda: (rebuild_exclusions() if not self._destroyed and listbox.get_parent() is not None else None, False)[1])
 
-        rebuild_exclusions()
         self._refresh_callbacks.append(rebuild_exclusions)
 
         ex_scroll = Gtk.ScrolledWindow()
@@ -935,8 +976,7 @@ class PreferencesWindow(Gtk.Window):
 
         install_btn.connect("clicked", on_install_btn_clicked)
 
-        def refresh_install_ui() -> None:
-            st = get_integration_status()
+        def refresh_install_ui(st: AppImageIntegrationStatus) -> None:
             busy = bool(self._is_install_busy()) if self._is_install_busy else False
             ctx = install_btn.get_style_context()
             ctx.remove_class("suggested-action")
@@ -995,7 +1035,7 @@ class PreferencesWindow(Gtk.Window):
         sys_grid.attach(upd_status_lbl, 0, r, 2, 1)
         r += 1
 
-        def refresh_update_ui() -> None:
+        def refresh_update_ui(_st: AppImageIntegrationStatus) -> None:
             checking = bool(self._is_checking_updates()) if self._is_checking_updates else False
             info = self._get_latest_update_info() if self._get_latest_update_info else None
             status_txt = (
@@ -1026,6 +1066,4 @@ class PreferencesWindow(Gtk.Window):
         about_btn.connect("clicked", lambda _b: show_about_dialog(parent=self))
         self._add_row(info_grid, 0, f"{__app_name__} v{__version__}", about_btn)
 
-        refresh_install_ui()
-        refresh_update_ui()
         return scroll

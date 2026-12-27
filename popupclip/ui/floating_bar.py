@@ -9,23 +9,14 @@ import gi
 gi.require_version("Gdk", "3.0")
 gi.require_version("GLib", "2.0")
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gdk, GLib, Gtk
+gi.require_version("Pango", "1.0")
+from gi.repository import Gdk, GLib, Gtk, Pango
 
 from ..config import ConfigManager
 from ..i18n import tr
+from ..positioning import primary_monitor_anchor
 from ..text_analyzer import ExtractedTargets
 from .styles import clamp_to_monitor, make_transparent_window
-
-
-def _default_toast_anchor() -> tuple[int, int]:
-    display = Gdk.Display.get_default()
-    if display is not None:
-        mon = display.get_primary_monitor() or display.get_monitor(0)
-        if mon is not None:
-            geo = mon.get_workarea()
-            if geo.width > 0 and geo.height > 0:
-                return int(geo.x + geo.width // 2), int(geo.y + 72)
-    return 640, 80
 
 
 def _raise_and_position_popup(win: Gtk.Window, x: int, y: int, width: int, height: int) -> None:
@@ -58,6 +49,7 @@ class FloatingBar:
         self._last_rect: tuple[int, int, int, int] | None = None
 
         self._hovered = False
+        self._destroyed = False
         self._auto_hide_id = 0
         self._toast_hide_id = 0
         self._current_text = ""
@@ -103,6 +95,8 @@ class FloatingBar:
         make_transparent_window(self._toast_win)
 
         self._toast_label = Gtk.Label()
+        self._toast_label.set_max_width_chars(64)
+        self._toast_label.set_ellipsize(Pango.EllipsizeMode.END)
         self._toast_label.get_style_context().add_class("popupclip-toast")
         self._toast_win.add(self._toast_label)
 
@@ -148,6 +142,8 @@ class FloatingBar:
         y: int,
         bottom_y: int | None = None,
     ) -> None:
+        if self._destroyed:
+            return
         self._cancel_auto_hide()
         if self._toast_hide_id:
             GLib.source_remove(self._toast_hide_id)
@@ -245,12 +241,14 @@ class FloatingBar:
         error: bool = False,
         top_center: bool = False,
     ) -> None:
+        if self._destroyed:
+            return
         if self._toast_hide_id:
             GLib.source_remove(self._toast_hide_id)
             self._toast_hide_id = 0
 
         if top_center or ((x is None and y is None) and (self._anchor_x == 0 and self._anchor_y == 0)):
-            tx, ty = _default_toast_anchor()
+            tx, ty = primary_monitor_anchor(y_offset=72, fallback=(640, 80))
         else:
             tx = self._anchor_x if x is None else x
             ty = self._anchor_y if y is None else y
@@ -275,10 +273,13 @@ class FloatingBar:
 
     def _hide_toast(self) -> bool:
         self._toast_hide_id = 0
-        self._toast_win.hide()
+        if not self._destroyed:
+            self._toast_win.hide()
         return GLib.SOURCE_REMOVE
 
     def hide(self) -> None:
+        if self._destroyed:
+            return
         was_visible = self._win.get_visible()
         self._cancel_auto_hide()
         if self._toast_hide_id:
@@ -315,7 +316,10 @@ class FloatingBar:
             self._auto_hide_id = 0
 
     def destroy(self) -> None:
+        if self._destroyed:
+            return
         self.hide()
+        self._destroyed = True
         if self._toast_hide_id:
             GLib.source_remove(self._toast_hide_id)
             self._toast_hide_id = 0

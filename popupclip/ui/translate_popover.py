@@ -15,6 +15,7 @@ from gi.repository import Gdk, GLib, Gtk, Pango
 
 from ..config import ConfigManager
 from ..i18n import tr
+from ..positioning import is_point_inside_rects
 from ..translator import TranslationResult
 from .styles import clamp_to_monitor, make_transparent_window
 
@@ -47,6 +48,7 @@ class TranslatePopover:
         self._focus_out_timer_id = 0
         self._copy_watchdog_id = 0
         self._copying = False
+        self._destroyed = False
 
         self._win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
         self._win.set_title(tr("PopupClip Traducción", "PopupClip Translation"))
@@ -158,6 +160,19 @@ class TranslatePopover:
             and not self._win.has_toplevel_focus()
         )
 
+    def contains_point(self, mx: int, my: int) -> bool:
+        if not self._win.get_visible():
+            return False
+        px, py = self._win.get_position()
+        alloc = self._win.get_allocation()
+        rects = [(px, py, max(1, alloc.width), max(1, alloc.height))]
+        if is_point_inside_rects(mx, my, rects, padding=14):
+            return True
+        for factor in (1.25, 1.5, 2.0, 0.8, 0.5):
+            if is_point_inside_rects(int(round(mx * factor)), int(round(my * factor)), rects, padding=14):
+                return True
+        return False
+
     def _compute_next_swap_lang(self, prev: TranslationResult) -> str:
         primary = str(self._config.get("translate_target_lang", "es") or "es").strip().lower()
         secondary = str(self._config.get("translate_secondary_lang", "en") or "en").strip().lower()
@@ -179,6 +194,8 @@ class TranslatePopover:
         self._present(event_time=event_time)
 
     def refresh_language(self) -> None:
+        if self._destroyed:
+            return
         self._win.set_title(tr("PopupClip Traducción", "PopupClip Translation"))
         self._title_lbl.set_text(tr("Traducción", "Translation"))
         self._pin_btn.set_tooltip_text(
@@ -190,8 +207,12 @@ class TranslatePopover:
         self._retry_btn.set_label(tr("Reintentar", "Retry"))
         self._prefs_btn.set_label(tr("Ajustes", "Settings"))
         self._web_btn.set_label(tr("Abrir web", "Open web"))
+        if self.visible:
+            pos_x, pos_y = self._compute_position_and_resize()
+            self._win.move(pos_x, pos_y)
 
     def _set_loading_widgets(self) -> None:
+        self._last_result = None
         self._spinner.show()
         self._spinner.start()
         self._lang_badge.set_text("…")
@@ -205,7 +226,7 @@ class TranslatePopover:
         self._prefs_btn.set_visible(False)
 
     def show_result(self, result: TranslationResult) -> None:
-        if not self.visible:
+        if self._destroyed or not self.visible:
             return
         self._spinner.stop()
         self._spinner.hide()
@@ -231,7 +252,7 @@ class TranslatePopover:
         self._win.move(pos_x, pos_y)
 
     def show_error(self, message: str) -> None:
-        if not self.visible:
+        if self._destroyed or not self.visible:
             return
         self._spinner.stop()
         self._spinner.hide()
@@ -266,7 +287,8 @@ class TranslatePopover:
     def _compute_position_and_resize(self) -> tuple[int, int]:
         _min_req, nat_req = self._container.get_preferred_size()
         width = max(368, nat_req.width + 8)
-        height = max(125, nat_req.height + 8)
+        _min_h, nat_h = self._container.get_preferred_height_for_width(width)
+        height = max(125, nat_h + 8)
         self._win.resize(width, height)
         return clamp_to_monitor(self._anchor_x, self._anchor_y, width, height, prefer_above=False)
 
@@ -346,11 +368,15 @@ class TranslatePopover:
             self.hide()
             return True
         if event.keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and self._last_result:
-            self._handle_copy()
-            return True
+            focused = self._win.get_focus()
+            if focused in (None, self._body_label, self._copy_btn):
+                self._handle_copy()
+                return True
+            return False
         if (event.state & Gdk.ModifierType.CONTROL_MASK) and event.keyval in (Gdk.KEY_c, Gdk.KEY_C):
             bounds = self._body_label.get_selection_bounds()
-            if not bounds and self._last_result:
+            has_sel = bool(bounds[0]) if isinstance(bounds, tuple) and bounds else bool(bounds)
+            if not has_sel and self._last_result:
                 self._handle_copy()
                 return True
         return False
@@ -368,5 +394,7 @@ class TranslatePopover:
             self._on_close()
 
     def destroy(self) -> None:
+        self._destroyed = True
         self._cancel_timers()
+        self._spinner.stop()
         self._win.destroy()

@@ -32,12 +32,15 @@ class ScratchpadWindow(Gtk.Window):
 
         self._updating_buffer = False
         self._save_timer_id = 0
+        self._store_idle_id = 0
+        self._destroyed = False
 
         self.set_default_size(540, 440)
         self.set_position(Gtk.WindowPosition.CENTER)
         self.set_icon_name("document-edit-symbolic")
         self.connect("delete-event", self._on_delete)
         self.connect("key-press-event", self._on_key_press)
+        self.connect("destroy", self._on_destroy)
 
         vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         vbox.set_margin_top(12)
@@ -90,7 +93,7 @@ class ScratchpadWindow(Gtk.Window):
         footer.pack_start(self._editor_btn, False, False, 0)
 
         self._clear_btn = Gtk.Button(label=tr("Limpiar", "Clear"))
-        self._clear_btn.connect("clicked", lambda _b: self._scratchpad.clear())
+        self._clear_btn.connect("clicked", self._handle_clear)
         footer.pack_end(self._clear_btn, False, False, 0)
 
         vbox.pack_start(footer, False, False, 0)
@@ -100,7 +103,15 @@ class ScratchpadWindow(Gtk.Window):
         self.refresh_from_store()
 
     def _on_store_changed(self) -> None:
-        GLib.idle_add(lambda: (self.refresh_from_store(), False)[1])
+        if self._destroyed or self._store_idle_id:
+            return
+        self._store_idle_id = GLib.idle_add(self._run_store_refresh)
+
+    def _run_store_refresh(self) -> bool:
+        self._store_idle_id = 0
+        if not self._destroyed:
+            self.refresh_from_store()
+        return GLib.SOURCE_REMOVE
 
     def refresh_language(self) -> None:
         self.set_title(tr("PopupClip — Nota de Recortes", "PopupClip — Clippings Note"))
@@ -124,7 +135,8 @@ class ScratchpadWindow(Gtk.Window):
                 self._text_view.scroll_to_mark(mark, 0.0, False, 0.0, 1.0)
             finally:
                 self._updating_buffer = False
-        count = self._scratchpad.count()
+        stripped = content.strip()
+        count = len([p for p in stripped.split("\n\n") if p.strip()]) if stripped else 0
         self._status_lbl.set_text(
             tr(
                 "Fragmentos acumulados: {n} (se actualiza en vivo con cada envío)",
@@ -151,8 +163,24 @@ class ScratchpadWindow(Gtk.Window):
 
     def _commit_save(self) -> bool:
         self._save_timer_id = 0
-        self._scratchpad.write_text(self._get_buffer_text())
+        if not self._destroyed:
+            self._scratchpad.write_text(self._get_buffer_text())
         return GLib.SOURCE_REMOVE
+
+    def _handle_clear(self, _btn) -> None:
+        if self._save_timer_id:
+            GLib.source_remove(self._save_timer_id)
+            self._save_timer_id = 0
+        self._scratchpad.clear()
+
+    def _on_destroy(self, _w) -> None:
+        self._destroyed = True
+        if self._store_idle_id:
+            GLib.source_remove(self._store_idle_id)
+            self._store_idle_id = 0
+        if self._save_timer_id:
+            GLib.source_remove(self._save_timer_id)
+            self._save_timer_id = 0
 
     def _flush_save(self) -> None:
         if self._save_timer_id:
@@ -172,6 +200,10 @@ class ScratchpadWindow(Gtk.Window):
         return True
 
     def flush_and_destroy(self) -> None:
+        self._destroyed = True
+        if self._store_idle_id:
+            GLib.source_remove(self._store_idle_id)
+            self._store_idle_id = 0
         self._flush_save()
         self.destroy()
 

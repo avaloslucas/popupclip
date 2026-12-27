@@ -5,9 +5,6 @@ from __future__ import annotations
 import os
 from typing import Any
 
-SUPPORTED_LANGUAGES = ("es", "en")
-LANGUAGE_SETTINGS = ("auto", "es", "en")
-
 _CURRENT_LANG = "es"
 
 
@@ -18,11 +15,12 @@ def detect_system_language(env: dict[str, str] | None = None) -> str:
         raw = str(source.get(key, "") or "").strip()
         if not raw:
             continue
-        first = raw.split(":", 1)[0].split(".", 1)[0].split("@", 1)[0].strip().lower()
-        if first.startswith("en"):
-            return "en"
-        if first.startswith("es"):
-            return "es"
+        for entry in raw.split(":"):
+            code = entry.split(".", 1)[0].split("@", 1)[0].strip().lower()
+            if code.startswith("en"):
+                return "en"
+            if code.startswith("es"):
+                return "es"
     return "es"
 
 

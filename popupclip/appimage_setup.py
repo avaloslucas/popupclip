@@ -8,12 +8,15 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from .config import xdg_cache_home, xdg_config_home, xdg_data_home
+from .i18n import tr
+
 APPIMAGE_NAME = "PopupClip"
 APPIMAGE_SETUP_DESKTOP_NAME = "appimage-setup-popupclip.desktop"
 AUTOSTART_DESKTOP_NAME = "popupclip.desktop"
 STARTUP_WM_CLASS = "popupclip"
 
-_APPIMAGE_INJECTED_ENV_VARS = (
+APPIMAGE_INJECTED_ENV_VARS = (
     "APPDIR",
     "APPIMAGE",
     "ARGV0",
@@ -51,7 +54,7 @@ def clean_appimage_env(
     env = dict(os.environ if base_env is None else base_env)
     appdir = env.get("APPDIR", "")
 
-    for var in _APPIMAGE_INJECTED_ENV_VARS:
+    for var in APPIMAGE_INJECTED_ENV_VARS:
         env.pop(var, None)
 
     if appdir:
@@ -117,32 +120,17 @@ def resolve_install_source_appimage() -> Path | None:
     return None
 
 
-def _xdg_data_home() -> Path:
-    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
-    return Path(xdg) if xdg else Path.home() / ".local" / "share"
-
-
-def _xdg_config_home() -> Path:
-    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
-    return Path(xdg) if xdg else Path.home() / ".config"
-
-
-def _xdg_cache_home() -> Path:
-    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
-    return Path(xdg) if xdg else Path.home() / ".cache"
-
-
 def appimage_dir_path() -> Path:
     custom = os.environ.get("APPIMAGE_DIR", "").strip()
     return Path(custom) if custom else Path.home() / "AppImages"
 
 
 def appimage_setup_desktop_path() -> Path:
-    return _xdg_data_home() / "applications" / APPIMAGE_SETUP_DESKTOP_NAME
+    return xdg_data_home() / "applications" / APPIMAGE_SETUP_DESKTOP_NAME
 
 
 def autostart_desktop_path() -> Path:
-    return _xdg_config_home() / "autostart" / AUTOSTART_DESKTOP_NAME
+    return xdg_config_home() / "autostart" / AUTOSTART_DESKTOP_NAME
 
 
 def read_desktop_key(file_path: Path, key: str) -> str | None:
@@ -276,12 +264,20 @@ def sync_autostart_entry(enabled: bool) -> None:
         if extracted_icon:
             icon_val = extracted_icon
 
-    escaped = str(exec_path).replace('"', '\\"')
+    escaped = (
+        str(exec_path)
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("`", "\\`")
+        .replace("$", "\\$")
+        .replace("%", "%%")
+    )
     content = (
         "[Desktop Entry]\n"
         "Type=Application\n"
         f"Name={APPIMAGE_NAME}\n"
-        "Comment=Barra flotante al seleccionar texto integrada al systray de GNOME\n"
+        "Comment=Floating action bar on text selection integrated with the GNOME systray\n"
+        "Comment[es]=Barra flotante al seleccionar texto integrada al systray de GNOME\n"
         f'Exec="{escaped}"\n'
         f"Icon={icon_val}\n"
         "Terminal=false\n"
@@ -303,10 +299,11 @@ def get_integration_status() -> AppImageIntegrationStatus:
     installed = installed_appimage is not None or desktop_entry is not None
     setup_bin = resolve_appimage_setup_bin()
     install_source = resolve_install_source_appimage()
+    current_bin = install_source or (Path(__file__).resolve().parent.parent / "scripts" / "run.sh")
 
     return AppImageIntegrationStatus(
         running_as_appimage=is_running_as_appimage(),
-        current_binary_path=str(resolve_persistent_executable()),
+        current_binary_path=str(current_bin),
         appimage_setup_available=setup_bin is not None,
         installed=installed,
         installed_appimage_path=str(installed_appimage) if installed_appimage else None,
@@ -326,13 +323,19 @@ def install_via_appimage_setup(
     setup_bin = resolve_appimage_setup_bin()
     if setup_bin is None:
         raise RuntimeError(
-            "No se encontró la herramienta `appimage-setup` (verificá ~/.local/bin/appimage-setup)."
+            tr(
+                "No se encontró la herramienta `appimage-setup` (verifica ~/.local/bin/appimage-setup).",
+                "Could not find `appimage-setup` (check ~/.local/bin/appimage-setup).",
+            )
         )
 
     src = source_appimage or resolve_install_source_appimage()
     if src is None or not src.is_file():
         raise RuntimeError(
-            "Para instalar PopupClip debés ejecutarlo desde su archivo .AppImage (o compilarlo primero en dist/)."
+            tr(
+                "Para instalar PopupClip debes ejecutarlo desde su archivo .AppImage (o compilarlo primero en dist/).",
+                "To install PopupClip, run it from its .AppImage file (or build it first in dist/).",
+            )
         )
 
     proc = subprocess.run(
@@ -346,7 +349,9 @@ def install_via_appimage_setup(
     )
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
-        raise RuntimeError(f"appimage-setup --install falló: {detail}")
+        raise RuntimeError(
+            tr("appimage-setup --install falló: {err}", "appimage-setup --install failed: {err}", err=detail)
+        )
 
     patch_desktop_wm_class(appimage_setup_desktop_path())
     if enable_autostart:
@@ -364,7 +369,10 @@ def uninstall_via_appimage_setup(
     setup_bin = resolve_appimage_setup_bin()
     if setup_bin is None:
         raise RuntimeError(
-            "No se encontró la herramienta `appimage-setup` (verificá ~/.local/bin/appimage-setup)."
+            tr(
+                "No se encontró la herramienta `appimage-setup` (verifica ~/.local/bin/appimage-setup).",
+                "Could not find `appimage-setup` (check ~/.local/bin/appimage-setup).",
+            )
         )
 
     installed_appimage, _ = find_installed_popupclip_appimage()
@@ -381,15 +389,17 @@ def uninstall_via_appimage_setup(
     )
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
-        raise RuntimeError(f"appimage-setup --uninstall falló: {detail}")
+        raise RuntimeError(
+            tr("appimage-setup --uninstall falló: {err}", "appimage-setup --uninstall failed: {err}", err=detail)
+        )
 
     sync_autostart_entry(False)
 
     if remove_app_data:
         for folder in (
-            _xdg_config_home() / "popupclip",
-            _xdg_data_home() / "popupclip",
-            _xdg_cache_home() / "popupclip",
+            xdg_config_home() / "popupclip",
+            xdg_data_home() / "popupclip",
+            xdg_cache_home() / "popupclip",
         ):
             if folder.is_dir() and not folder.is_symlink():
                 shutil.rmtree(folder, ignore_errors=True)
