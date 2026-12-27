@@ -2,6 +2,12 @@
 
 Todos los cambios relevantes de **PopupClip** (autor: Avalos Lucas Seraín `<avaloslucas@gmail.com>`) se versionan siguiendo Semantic Versioning (`MAJOR.MINOR.PATCH`).
 
+## [1.1.7] — 2026-12-27
+### Corregido
+- **Lista de idiomas con scroll completo en `TranslatePopover` (`translate_popover.py`, `styles.py`)**:
+  - Reemplazado el `Gtk.Popover` (que GTK3 recortaba contra los bordes superiores de la ventana en traducciones cortas) por un panel desplegable integrado con `Gtk.ScrolledWindow` (`set_overlay_scrolling(False)` + barra de desplazamiento vertical siempre visible y rueda del mouse).
+  - La ventana se expande y reposiciona suavemente dentro del monitor al abrir el selector y vuelve a su tamaño compacto al elegir idioma o pulsar `Esc`.
+
 ## [1.1.6] — 2026-12-27
 ### Añadido
 - **Selector persistente de idioma destino en el panel de Traducción (`translate_popover.py`, `translator.py`, `styles.py`)**:

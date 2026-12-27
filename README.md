@@ -15,14 +15,14 @@
 
 ---
 
-# PopupClip (v1.1.6)
+# PopupClip (v1.1.7)
 
 **Seleccioná cualquier texto en GNOME y actuá al instante sin cambiar de ventana.** Aparece una mini barra flotante junto al cursor (sin robar foco) para traducir, buscar en la web o Wikipedia, copiar limpio, abrir enlaces, enviar fragmentos a otras aplicaciones o juntarlos en tu *Nota de Recortes* — **sin instalar extensiones de GNOME**.
 
-## ✨ Novedades de la última versión (v1.1.6)
+## ✨ Novedades de la última versión (v1.1.7)
 
-- **Selector persistente de idioma destino en el panel de Traducción (`EN → [Español ▾]`):** elegí al vuelo entre 10 idiomas frecuentes (o tu código personalizado) directamente en el encabezado del popover, retraduciendo al instante y guardando `translate_target_lang` en `config.json` para futuras traducciones.
-- **Resiliencia automática frente a `HTTP 429` y caché LRU (incluye `v1.1.5`):** respaldo automático transparente con **MyMemory** (gratuito, sin clave, también elegible en Ajustes) cuando Google Translate limita peticiones o falla, caché LRU en memoria (128 traducciones / 15 min) y mensajes de error limpios y bilingües sin HTML crudo. Ver historial completo en [CHANGELOG.md](CHANGELOG.md).
+- **Lista de idiomas con scroll completo en el panel de Traducción (`translate_popover.py`, `styles.py`):** reemplazado el `Gtk.Popover` (que GTK3 recortaba en traducciones cortas) por un panel desplegable integrado con `Gtk.ScrolledWindow` y barra vertical siempre visible, expandiendo y reposicionando la ventana dentro del monitor al abrir el selector y volviendo al tamaño compacto al elegir idioma o pulsar `Esc`.
+- *(Incluye el selector persistente de idioma destino en el popover de `v1.1.6` y el respaldo automático con MyMemory ante `HTTP 429` + caché LRU de `v1.1.5`).* Ver historial completo en [CHANGELOG.md](CHANGELOG.md).
 
 ## ¿Qué podés hacer con PopupClip?
 
@@ -33,11 +33,11 @@
 
 ## Cómo instalarlo en 3 pasos (Linux / GNOME)
 
-1. Descargá `PopupClip-1.1.6-x86_64.AppImage` desde **[Último Release (v1.1.6)](https://github.com/avaloslucas/popupclip/releases/latest)**.
+1. Descargá `PopupClip-1.1.7-x86_64.AppImage` desde **[Último Release (v1.1.7)](https://github.com/avaloslucas/popupclip/releases/latest)**.
 2. Dale permiso de ejecución y abrilo:
    ```bash
-   chmod +x PopupClip-1.1.6-x86_64.AppImage
-   ./PopupClip-1.1.6-x86_64.AppImage
+   chmod +x PopupClip-1.1.7-x86_64.AppImage
+   ./PopupClip-1.1.7-x86_64.AppImage
    ```
 3. Desde **Preferencias → General** o el menú del **systray**, tocá **Instalar en el sistema** para sumarlo al menú de GNOME y al inicio automático mediante **[appimage-setup](https://github.com/avaloslucas/appimage-setup)**.
 

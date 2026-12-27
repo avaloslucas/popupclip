@@ -56,6 +56,7 @@ class TranslatePopover:
         self._copy_watchdog_id = 0
         self._copying = False
         self._destroyed = False
+        self._toggling_lang_btn = False
         self._last_lang_menu_saved: str | None = None
 
         self._win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
@@ -96,7 +97,7 @@ class TranslatePopover:
             False,
             0,
         )
-        self._lang_btn = Gtk.MenuButton()
+        self._lang_btn = Gtk.ToggleButton()
         self._lang_btn.add(lang_btn_box)
         self._lang_btn.set_tooltip_text(
             tr(
@@ -105,14 +106,7 @@ class TranslatePopover:
             )
         )
         self._lang_btn.get_style_context().add_class("popupclip-lang-btn")
-
-        self._lang_popover = Gtk.Popover.new(self._lang_btn)
-        self._lang_popover.set_position(Gtk.PositionType.BOTTOM)
-        self._lang_popover.get_style_context().add_class("popupclip-lang-popover")
-        self._lang_menu_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        self._lang_popover.add(self._lang_menu_box)
-        self._lang_btn.set_popover(self._lang_popover)
-        self._lang_popover.connect("show", lambda _p: self._rebuild_lang_menu())
+        self._lang_btn.connect("toggled", self._on_lang_btn_toggled)
         header.pack_start(self._lang_btn, False, False, 0)
 
         self._pin_btn = Gtk.ToggleButton()
@@ -129,6 +123,25 @@ class TranslatePopover:
         close_btn.connect("clicked", lambda _b: self.hide())
         header.pack_start(close_btn, False, False, 0)
         self._container.pack_start(header, False, False, 0)
+
+        # Inline scrollable language picker (mouse wheel + always-visible scrollbar, never clipped)
+        self._lang_scroll = Gtk.ScrolledWindow()
+        self._lang_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.ALWAYS)
+        self._lang_scroll.set_overlay_scrolling(False)
+        self._lang_scroll.set_shadow_type(Gtk.ShadowType.NONE)
+        self._lang_scroll.set_min_content_height(176)
+        self._lang_scroll.set_max_content_height(176)
+        self._lang_scroll.set_propagate_natural_height(False)
+        self._lang_scroll.get_style_context().add_class("popupclip-lang-scroll")
+        self._lang_scroll.set_no_show_all(True)
+
+        self._lang_menu_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self._lang_menu_box.set_margin_top(2)
+        self._lang_menu_box.set_margin_bottom(2)
+        self._lang_menu_box.set_margin_start(2)
+        self._lang_menu_box.set_margin_end(4)
+        self._lang_scroll.add(self._lang_menu_box)
+        self._container.pack_start(self._lang_scroll, False, False, 0)
 
         # Scrollable body
         scroll = Gtk.ScrolledWindow()
@@ -193,15 +206,13 @@ class TranslatePopover:
             self._win.get_visible()
             and not self._pin_btn.get_active()
             and not self._copying
-            and not self._lang_popover.get_visible()
+            and not self._lang_scroll.get_visible()
             and not self._win.has_toplevel_focus()
         )
 
     def contains_point(self, mx: int, my: int) -> bool:
         if not self._win.get_visible():
             return False
-        if self._lang_popover.get_visible():
-            return True
         px, py = self._win.get_position()
         alloc = self._win.get_allocation()
         rects = [(px, py, max(1, alloc.width), max(1, alloc.height))]
@@ -261,13 +272,43 @@ class TranslatePopover:
 
         self._lang_menu_box.show_all()
 
+    def _set_lang_picker_open(self, opened: bool, *, resize: bool = True) -> None:
+        if self._lang_btn.get_active() != opened:
+            self._toggling_lang_btn = True
+            try:
+                self._lang_btn.set_active(opened)
+            finally:
+                self._toggling_lang_btn = False
+        if opened:
+            self._rebuild_lang_menu()
+            child = self._lang_scroll.get_child()
+            if child is not None:
+                child.show_all()
+            self._lang_scroll.show()
+            vadj = self._lang_scroll.get_vadjustment()
+            if vadj is not None:
+                vadj.set_value(0)
+        else:
+            self._lang_scroll.hide()
+        if resize and self.visible:
+            pos_x, pos_y = self._compute_position_and_resize()
+            self._win.move(pos_x, pos_y)
+
+    def _on_lang_btn_toggled(self, btn: Gtk.ToggleButton) -> None:
+        if self._toggling_lang_btn:
+            return
+        self._set_lang_picker_open(btn.get_active(), resize=True)
+
     def _on_pick_target_language(self, code: str) -> None:
-        self._lang_popover.popdown()
+        self._set_lang_picker_open(False, resize=False)
         saved_code = apply_target_language_preference(self._config, code)
         self._update_target_lang_button(saved_code)
         if self._source_text:
             self._set_loading_widgets(target_code=saved_code)
             self._on_target_lang_changed(self._source_text, saved_code)
+        if self.visible:
+            pos_x, pos_y = self._compute_position_and_resize()
+            self._win.move(pos_x, pos_y)
 
     def show_loading(self, source_text: str, x: int, y: int, *, event_time: int = 0) -> None:
         self._source_text = source_text
@@ -276,6 +317,7 @@ class TranslatePopover:
         self._anchor_x = x
         self._anchor_y = y
 
+        self._set_lang_picker_open(False, resize=False)
         self._set_loading_widgets()
         self._present(event_time=event_time)
 
@@ -390,7 +432,7 @@ class TranslatePopover:
         return clamp_to_monitor(self._anchor_x, self._anchor_y, width, height, prefer_above=False)
 
     def _on_focus_out(self, _w, _event) -> bool:
-        if self._pin_btn.get_active() or self._copying or self._lang_popover.get_visible():
+        if self._pin_btn.get_active() or self._copying:
             return False
         elapsed = time.monotonic() - self._shown_at
         delay = max(100, int((0.25 - elapsed) * 1000)) if elapsed < 0.25 else 100
@@ -400,7 +442,7 @@ class TranslatePopover:
         return False
 
     def _check_focus_lost(self) -> bool:
-        if self._pin_btn.get_active() or self._copying or self._lang_popover.get_visible() or not self.visible:
+        if self._pin_btn.get_active() or self._copying or not self.visible:
             self._focus_out_timer_id = 0
             return GLib.SOURCE_REMOVE
         if Gtk.grab_get_current() is not None:
@@ -463,8 +505,8 @@ class TranslatePopover:
 
     def _on_key_press(self, _w, event) -> bool:
         if event.keyval == Gdk.KEY_Escape:
-            if self._lang_popover.get_visible():
-                self._lang_popover.popdown()
+            if self._lang_scroll.get_visible():
+                self._set_lang_picker_open(False, resize=True)
                 return True
             self.hide()
             return True
@@ -487,8 +529,7 @@ class TranslatePopover:
         self._spinner.stop()
         self._copying = False
         self._pin_btn.set_active(False)
-        if self._lang_popover.get_visible():
-            self._lang_popover.popdown()
+        self._set_lang_picker_open(False, resize=False)
         if self._win.get_visible():
             self._win.hide()
             display = Gdk.Display.get_default()

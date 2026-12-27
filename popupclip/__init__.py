@@ -2,7 +2,7 @@
 
 __app_id__ = "dev.popupclip.PopupClip"
 __app_name__ = "PopupClip"
-__version__ = "1.1.6"
+__version__ = "1.1.7"
 __author__ = "Avalos Lucas Seraín"
 __author_email__ = "avaloslucas@gmail.com"
 __copyright__ = "© 2026 Avalos Lucas Seraín"

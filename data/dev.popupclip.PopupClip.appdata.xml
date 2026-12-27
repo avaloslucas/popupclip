@@ -28,6 +28,11 @@
   </description>
   <launchable type="desktop-id">popupclip.desktop</launchable>
   <releases>
+    <release version="1.1.7" date="2026-12-27">
+      <description>
+        <p>Lista de selección de idioma en la ventana de Traducción reemplazada por un panel desplegable integrado con scroll (rueda del mouse + barra de desplazamiento siempre visible), evitando que GTK3 recorte los idiomas superiores en traducciones cortas.</p>
+      </description>
+    </release>
     <release version="1.1.6" date="2026-12-27">
       <description>
         <p>Selector persistente de idioma destino directamente en la ventana flotante de Traducción: permite elegir al instante a qué idioma traducir (Español, English, Português, Français, Deutsch, Italiano, 日本語, 한국어, 中文, Русский), retraduce de inmediato y recuerda la elección en disco hasta que vuelvas a cambiarlo.</p>

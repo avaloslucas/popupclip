@@ -125,12 +125,32 @@ POPUPCLIP_CSS = b"""
     color: #ffffff;
 }
 
-.popupclip-lang-popover {
-    background-color: rgba(28, 28, 34, 0.99);
-    border: 1px solid rgba(255, 255, 255, 0.18);
+.popupclip-lang-scroll {
+    background-color: rgba(16, 16, 20, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: 10px;
-    padding: 4px;
-    color: #f3f3f5;
+    padding: 3px;
+}
+
+.popupclip-lang-scroll viewport {
+    background-color: transparent;
+}
+
+.popupclip-lang-scroll scrollbar {
+    background-color: rgba(255, 255, 255, 0.05);
+    border-radius: 6px;
+}
+
+.popupclip-lang-scroll scrollbar slider {
+    min-width: 7px;
+    min-height: 28px;
+    border-radius: 6px;
+    background-color: rgba(153, 193, 241, 0.45);
+}
+
+.popupclip-lang-scroll scrollbar slider:hover,
+.popupclip-lang-scroll scrollbar slider:active {
+    background-color: rgba(153, 193, 241, 0.80);
 }
 
 .popupclip-lang-item {
