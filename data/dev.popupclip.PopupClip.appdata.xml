@@ -28,6 +28,16 @@
   </description>
   <launchable type="desktop-id">popupclip.desktop</launchable>
   <releases>
+    <release version="1.1.6" date="2026-12-27">
+      <description>
+        <p>Selector persistente de idioma destino directamente en la ventana flotante de Traducción: permite elegir al instante a qué idioma traducir (Español, English, Português, Français, Deutsch, Italiano, 日本語, 한국어, 中文, Русский), retraduce de inmediato y recuerda la elección en disco hasta que vuelvas a cambiarlo.</p>
+      </description>
+    </release>
+    <release version="1.1.5" date="2026-12-27">
+      <description>
+        <p>Resiliencia del traductor ante límites HTTP 429 de Google Translate: respaldo automático transparente mediante MyMemory con pausa temporal de Google, caché LRU en memoria (15 min) para evitar peticiones repetidas, proveedor MyMemory seleccionable en Ajustes y mensajes de error limpios sin volcar código HTML crudo.</p>
+      </description>
+    </release>
     <release version="1.1.4" date="2026-12-27">
       <description>
         <p>Sincronización completa de lanzadores .desktop de GNOME y autostart tras cada actualización (tanto con appimage-setup como en modo portable), limpieza de versiones .AppImage anteriores y entradas .desktop duplicadas, autorreparación silenciosa al iniciar, y mejora del chequeo inicial de actualizaciones (100% silencioso si no hay novedades, con reintento silencioso post-inicio y aviso limpio solo cuando hay versión nueva).</p>

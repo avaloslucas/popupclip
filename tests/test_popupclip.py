@@ -1057,6 +1057,159 @@ class TestTranslatorParsers(unittest.TestCase):
         )
         self.assertEqual((d_res.translated_text, d_res.source_lang), ("Hola", "en"))
 
+    def test_translator_http_429_fallback_cache_and_html_sanitization(self):
+        import io
+        import urllib.error
+        from unittest.mock import patch
+        from popupclip.translator import (
+            Translator,
+            format_http_error,
+            parse_mymemory_response,
+            sanitize_http_error_detail,
+            split_text_for_mymemory,
+        )
+
+        # 1) HTML error pages (like Google's 429 "Sorry..." page) must NEVER leak raw HTML into the UI
+        google_html_429 = (
+            '<html><head><meta http-equiv="content-type" content="text/html; charset=utf-8"/>'
+            '<title>Sorry...</title><style> body { font-family: verdana; }</style></head><body>Sorry</body></html>'
+        )
+        self.assertEqual(sanitize_http_error_detail(google_html_429), "")
+        msg_429 = format_http_error(429, google_html_429)
+        self.assertNotIn("<html", msg_429.lower())
+        self.assertIn("429", msg_429)
+
+        # 2) MyMemory parser decodes HTML entities and detects language / quota errors
+        mm = parse_mymemory_response(
+            json.dumps(
+                {
+                    "responseData": {"translatedText": "Hola &quot;mundo&quot;", "detectedLanguage": "en"},
+                    "quotaFinished": False,
+                    "responseStatus": 200,
+                }
+            ),
+            "es",
+        )
+        self.assertEqual((mm.translated_text, mm.source_lang, mm.target_lang), ('Hola "mundo"', "en", "es"))
+        with self.assertRaises(RuntimeError):
+            parse_mymemory_response(json.dumps({"quotaFinished": True, "responseStatus": 429}), "es")
+
+        # 3) Byte-bounded MyMemory chunking preserves paragraph vs sentence separators
+        long_text = ("Primera oración de prueba bastante larga para superar el límite. " * 9).strip()
+        chunks = split_text_for_mymemory(long_text, max_bytes=200, max_chunks=10)
+        self.assertGreater(len(chunks), 1)
+        for chunk, _sep in chunks:
+            self.assertLessEqual(len(chunk.encode("utf-8")), 200)
+
+        # 4) Google HTTP 429 -> seamless MyMemory fallback + cooldown + LRU cache
+        calls: list[str] = []
+
+        class FakeResp(io.BytesIO):
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                self.close()
+
+        def fake_urlopen(req, timeout=0):
+            url = req.full_url
+            calls.append(url)
+            if "translate.googleapis.com" in url:
+                raise urllib.error.HTTPError(
+                    url, 429, "Too Many Requests", {}, io.BytesIO(google_html_429.encode("utf-8"))
+                )
+            if "api.mymemory.translated.net" in url:
+                payload = json.dumps(
+                    {
+                        "responseData": {"translatedText": "Hola mundo", "detectedLanguage": "en"},
+                        "quotaFinished": False,
+                        "responseStatus": 200,
+                    }
+                ).encode("utf-8")
+                return FakeResp(payload)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConfigManager(Path(tmp) / "config.json")
+            tr_obj = Translator(cfg)
+            with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                res1 = tr_obj.translate_sync("Hello world", explicit_target_lang="es")
+                self.assertEqual(res1.translated_text, "Hola mundo")
+                self.assertEqual(len(calls), 2)  # 1 failed Google 429 + 1 MyMemory fallback
+
+                # Exact repeat hits LRU cache -> 0 new HTTP requests!
+                res1_cached = tr_obj.translate_sync("Hello world", explicit_target_lang="es")
+                self.assertEqual(res1_cached.translated_text, "Hola mundo")
+                self.assertEqual(len(calls), 2)
+
+                # Different text during Google cooldown skips Google directly -> only MyMemory called!
+                res2 = tr_obj.translate_sync("Good morning", explicit_target_lang="es")
+                self.assertEqual(res2.translated_text, "Hola mundo")
+                self.assertEqual(len(calls), 3)
+                self.assertIn("api.mymemory.translated.net", calls[-1])
+
+                # Explicit mymemory provider works directly
+                cfg.set("translate_provider", "mymemory")
+                res3 = tr_obj.translate_sync("See you later", explicit_target_lang="es")
+                self.assertEqual(res3.translated_text, "Hola mundo")
+                self.assertIn("api.mymemory.translated.net", calls[-1])
+
+            # If both Google & MyMemory fail with HTML 429, user sees clean message with ZERO raw HTML
+            def always_429(req, timeout=0):
+                raise urllib.error.HTTPError(
+                    req.full_url, 429, "Too Many Requests", {}, io.BytesIO(google_html_429.encode("utf-8"))
+                )
+
+            tr_fail = Translator(cfg)
+            cfg.set("translate_provider", "google")
+            with patch("urllib.request.urlopen", side_effect=always_429):
+                with self.assertRaises(RuntimeError) as ctx:
+                    tr_fail.translate_sync("Another phrase", explicit_target_lang="es")
+                self.assertNotIn("<html", str(ctx.exception).lower())
+                self.assertIn("429", str(ctx.exception))
+
+    def test_persistent_target_language_preference_and_display_names(self):
+        from popupclip.translator import (
+            TranslationResult,
+            Translator,
+            apply_target_language_preference,
+            language_display_name,
+        )
+
+        self.assertEqual(language_display_name("es"), "Español")
+        self.assertEqual(language_display_name("en"), "English")
+        self.assertEqual(language_display_name("pt-BR"), "Português")
+        self.assertEqual(language_display_name("zh-CN"), "中文")
+        self.assertEqual(language_display_name("pl"), "PL")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg = ConfigManager(cfg_path)
+            self.assertEqual(cfg.get("translate_target_lang"), "es")
+            self.assertEqual(cfg.get("translate_secondary_lang"), "en")
+
+            # Picking French persists to disk and keeps secondary language distinct
+            self.assertEqual(apply_target_language_preference(cfg, "fr"), "fr")
+            reloaded = ConfigManager(cfg_path)
+            self.assertEqual(reloaded.get("translate_target_lang"), "fr")
+            self.assertEqual(reloaded.get("translate_secondary_lang"), "en")
+
+            # Picking English (the current secondary) swaps previous primary ("fr") into secondary
+            apply_target_language_preference(reloaded, "en")
+            self.assertEqual(reloaded.get("translate_target_lang"), "en")
+            self.assertEqual(reloaded.get("translate_secondary_lang"), "fr")
+
+            # Next automatic translation uses the persisted target language ("pt") until changed again
+            apply_target_language_preference(reloaded, "pt")
+            seen_targets: list[str] = []
+            tr_obj = Translator(reloaded)
+            tr_obj._dispatch = lambda _p, _txt, tgt, _src: (seen_targets.append(tgt), TranslationResult("Olá", "en", tgt))[1]  # type: ignore[method-assign]
+            res = tr_obj.translate_sync("Hello world")
+            self.assertEqual(res.target_lang, "pt")
+            self.assertEqual(seen_targets, ["pt"])
+
 
 class TestAppImageSetupAndUpdater(unittest.TestCase):
     def test_clean_appimage_env_and_resolve_setup_bin(self):

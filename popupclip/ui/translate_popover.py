@@ -16,7 +16,12 @@ from gi.repository import Gdk, GLib, Gtk, Pango
 from ..config import ConfigManager
 from ..i18n import tr
 from ..positioning import is_point_inside_rects
-from ..translator import TranslationResult
+from ..translator import (
+    COMMON_LANGUAGES,
+    TranslationResult,
+    apply_target_language_preference,
+    language_display_name,
+)
 from .styles import clamp_to_monitor, make_transparent_window
 
 
@@ -29,6 +34,7 @@ class TranslatePopover:
         on_open_browser: Callable[[str, str, int], None],
         on_swap: Callable[[str, TranslationResult], None],
         on_retry: Callable[[str], None],
+        on_target_lang_changed: Callable[[str, str], None],
         on_open_prefs: Callable[[int], None],
         on_close: Callable[[], None],
     ):
@@ -37,6 +43,7 @@ class TranslatePopover:
         self._on_open_browser = on_open_browser
         self._on_swap = on_swap
         self._on_retry = on_retry
+        self._on_target_lang_changed = on_target_lang_changed
         self._on_open_prefs = on_open_prefs
         self._on_close = on_close
 
@@ -49,6 +56,7 @@ class TranslatePopover:
         self._copy_watchdog_id = 0
         self._copying = False
         self._destroyed = False
+        self._last_lang_menu_saved: str | None = None
 
         self._win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
         self._win.set_title(tr("PopupClip Traducción", "PopupClip Translation"))
@@ -78,6 +86,34 @@ class TranslatePopover:
         self._lang_badge = Gtk.Label(label="…")
         self._lang_badge.get_style_context().add_class("popupclip-badge")
         header.pack_start(self._lang_badge, False, False, 0)
+
+        self._lang_btn_label = Gtk.Label(label="")
+        lang_btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        lang_btn_box.pack_start(self._lang_btn_label, False, False, 0)
+        lang_btn_box.pack_start(
+            Gtk.Image.new_from_icon_name("pan-down-symbolic", Gtk.IconSize.MENU),
+            False,
+            False,
+            0,
+        )
+        self._lang_btn = Gtk.MenuButton()
+        self._lang_btn.add(lang_btn_box)
+        self._lang_btn.set_tooltip_text(
+            tr(
+                "Idioma destino (se guarda para próximas traducciones)",
+                "Target language (saved for future translations)",
+            )
+        )
+        self._lang_btn.get_style_context().add_class("popupclip-lang-btn")
+
+        self._lang_popover = Gtk.Popover.new(self._lang_btn)
+        self._lang_popover.set_position(Gtk.PositionType.BOTTOM)
+        self._lang_popover.get_style_context().add_class("popupclip-lang-popover")
+        self._lang_menu_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self._lang_popover.add(self._lang_menu_box)
+        self._lang_btn.set_popover(self._lang_popover)
+        self._lang_popover.connect("show", lambda _p: self._rebuild_lang_menu())
+        header.pack_start(self._lang_btn, False, False, 0)
 
         self._pin_btn = Gtk.ToggleButton()
         self._pin_btn.set_image(Gtk.Image.new_from_icon_name("view-pin-symbolic", Gtk.IconSize.MENU))
@@ -157,12 +193,15 @@ class TranslatePopover:
             self._win.get_visible()
             and not self._pin_btn.get_active()
             and not self._copying
+            and not self._lang_popover.get_visible()
             and not self._win.has_toplevel_focus()
         )
 
     def contains_point(self, mx: int, my: int) -> bool:
         if not self._win.get_visible():
             return False
+        if self._lang_popover.get_visible():
+            return True
         px, py = self._win.get_position()
         alloc = self._win.get_allocation()
         rects = [(px, py, max(1, alloc.width), max(1, alloc.height))]
@@ -183,6 +222,53 @@ class TranslatePopover:
             return primary
         return prev.source_lang if prev.source_lang and prev.source_lang != "auto" else primary
 
+    def _update_target_lang_button(self, code: str | None = None) -> None:
+        active_code = (code or str(self._config.get("translate_target_lang", "es") or "es")).strip()
+        self._lang_btn_label.set_text(language_display_name(active_code))
+
+    def _rebuild_lang_menu(self) -> None:
+        saved = str(self._config.get("translate_target_lang", "es") or "es").strip()
+        if saved == self._last_lang_menu_saved and self._lang_menu_box.get_children():
+            return
+        self._last_lang_menu_saved = saved
+
+        for ch in self._lang_menu_box.get_children():
+            self._lang_menu_box.remove(ch)
+            ch.destroy()
+
+        items = list(COMMON_LANGUAGES)
+        if saved and not any(code.lower() == saved.lower() for code, _name in items):
+            items.insert(0, (saved, language_display_name(saved)))
+
+        for code, name in items:
+            is_saved = code.lower() == saved.lower()
+            row_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            lbl = Gtk.Label(label=f"{name} ({code})" if name.lower() != code.lower() else code.upper())
+            lbl.set_xalign(0)
+            row_box.pack_start(lbl, True, True, 0)
+            if is_saved:
+                chk = Gtk.Label(label="✓")
+                row_box.pack_end(chk, False, False, 0)
+
+            btn = Gtk.Button()
+            btn.add(row_box)
+            ctx = btn.get_style_context()
+            ctx.add_class("popupclip-lang-item")
+            if is_saved:
+                ctx.add_class("popupclip-lang-item-active")
+            btn.connect("clicked", lambda _b, c=code: self._on_pick_target_language(c))
+            self._lang_menu_box.pack_start(btn, False, False, 0)
+
+        self._lang_menu_box.show_all()
+
+    def _on_pick_target_language(self, code: str) -> None:
+        self._lang_popover.popdown()
+        saved_code = apply_target_language_preference(self._config, code)
+        self._update_target_lang_button(saved_code)
+        if self._source_text:
+            self._set_loading_widgets(target_code=saved_code)
+            self._on_target_lang_changed(self._source_text, saved_code)
+
     def show_loading(self, source_text: str, x: int, y: int, *, event_time: int = 0) -> None:
         self._source_text = source_text
         self._last_result = None
@@ -198,6 +284,12 @@ class TranslatePopover:
             return
         self._win.set_title(tr("PopupClip Traducción", "PopupClip Translation"))
         self._title_lbl.set_text(tr("Traducción", "Translation"))
+        self._lang_btn.set_tooltip_text(
+            tr(
+                "Idioma destino (se guarda para próximas traducciones)",
+                "Target language (saved for future translations)",
+            )
+        )
         self._pin_btn.set_tooltip_text(
             tr("Fijar ventana (no cerrar al cambiar de app)", "Pin window (keep open when switching apps)")
         )
@@ -211,11 +303,12 @@ class TranslatePopover:
             pos_x, pos_y = self._compute_position_and_resize()
             self._win.move(pos_x, pos_y)
 
-    def _set_loading_widgets(self) -> None:
+    def _set_loading_widgets(self, *, target_code: str | None = None) -> None:
         self._last_result = None
         self._spinner.show()
         self._spinner.start()
         self._lang_badge.set_text("…")
+        self._update_target_lang_button(target_code)
         ctx = self._body_label.get_style_context()
         ctx.remove_class("popupclip-error-text")
         ctx.add_class("popupclip-body-text")
@@ -231,7 +324,9 @@ class TranslatePopover:
         self._spinner.stop()
         self._spinner.hide()
         self._last_result = result
-        self._lang_badge.set_text(f"{result.source_lang.upper()} → {result.target_lang.upper()}")
+        src_disp = (result.source_lang or "auto").upper()
+        self._lang_badge.set_text(f"{src_disp} →")
+        self._update_target_lang_button(result.target_lang)
 
         ctx = self._body_label.get_style_context()
         ctx.remove_class("popupclip-error-text")
@@ -267,7 +362,9 @@ class TranslatePopover:
         self._copy_btn.set_sensitive(False)
         self._swap_btn.set_sensitive(False)
         self._retry_btn.set_visible(True)
-        self._prefs_btn.set_visible(any(k in message.lower() for k in ("api", "clave", "key")))
+        self._prefs_btn.set_visible(
+            any(k in message.lower() for k in ("api", "clave", "key", "429", "ajustes", "settings"))
+        )
         pos_x, pos_y = self._compute_position_and_resize()
         self._win.move(pos_x, pos_y)
 
@@ -293,7 +390,7 @@ class TranslatePopover:
         return clamp_to_monitor(self._anchor_x, self._anchor_y, width, height, prefer_above=False)
 
     def _on_focus_out(self, _w, _event) -> bool:
-        if self._pin_btn.get_active() or self._copying:
+        if self._pin_btn.get_active() or self._copying or self._lang_popover.get_visible():
             return False
         elapsed = time.monotonic() - self._shown_at
         delay = max(100, int((0.25 - elapsed) * 1000)) if elapsed < 0.25 else 100
@@ -303,7 +400,7 @@ class TranslatePopover:
         return False
 
     def _check_focus_lost(self) -> bool:
-        if self._pin_btn.get_active() or self._copying or not self.visible:
+        if self._pin_btn.get_active() or self._copying or self._lang_popover.get_visible() or not self.visible:
             self._focus_out_timer_id = 0
             return GLib.SOURCE_REMOVE
         if Gtk.grab_get_current() is not None:
@@ -341,7 +438,8 @@ class TranslatePopover:
     def _handle_swap(self, _btn) -> None:
         if self._source_text and self._last_result:
             prev = self._last_result
-            self._set_loading_widgets()
+            next_lang = self._compute_next_swap_lang(prev)
+            self._set_loading_widgets(target_code=next_lang)
             self._on_swap(self._source_text, prev)
 
     def _handle_retry(self, _btn) -> None:
@@ -365,6 +463,9 @@ class TranslatePopover:
 
     def _on_key_press(self, _w, event) -> bool:
         if event.keyval == Gdk.KEY_Escape:
+            if self._lang_popover.get_visible():
+                self._lang_popover.popdown()
+                return True
             self.hide()
             return True
         if event.keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and self._last_result:
@@ -386,6 +487,8 @@ class TranslatePopover:
         self._spinner.stop()
         self._copying = False
         self._pin_btn.set_active(False)
+        if self._lang_popover.get_visible():
+            self._lang_popover.popdown()
         if self._win.get_visible():
             self._win.hide()
             display = Gdk.Display.get_default()

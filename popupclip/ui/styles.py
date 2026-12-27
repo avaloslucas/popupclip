@@ -106,6 +106,55 @@ POPUPCLIP_CSS = b"""
     padding: 2px 7px;
 }
 
+.popupclip-lang-btn {
+    background-image: none;
+    background-color: rgba(53, 132, 228, 0.28);
+    border: 1px solid rgba(98, 160, 234, 0.42);
+    box-shadow: none;
+    border-radius: 7px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 700;
+    color: #d6e9ff;
+}
+
+.popupclip-lang-btn:hover,
+.popupclip-lang-btn:checked {
+    background-color: rgba(53, 132, 228, 0.50);
+    border-color: rgba(153, 193, 241, 0.72);
+    color: #ffffff;
+}
+
+.popupclip-lang-popover {
+    background-color: rgba(28, 28, 34, 0.99);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 10px;
+    padding: 4px;
+    color: #f3f3f5;
+}
+
+.popupclip-lang-item {
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    border-radius: 7px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    color: #f3f3f5;
+}
+
+.popupclip-lang-item:hover {
+    background-color: rgba(255, 255, 255, 0.12);
+    color: #ffffff;
+}
+
+.popupclip-lang-item-active {
+    background-color: rgba(53, 132, 228, 0.36);
+    color: #ffffff;
+}
+
 .popupclip-pill-tag {
     font-size: 10px;
     font-weight: 700;

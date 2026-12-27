@@ -2,6 +2,21 @@
 
 Todos los cambios relevantes de **PopupClip** (autor: Avalos Lucas Seraín `<avaloslucas@gmail.com>`) se versionan siguiendo Semantic Versioning (`MAJOR.MINOR.PATCH`).
 
+## [1.1.6] — 2026-12-27
+### Añadido
+- **Selector persistente de idioma destino en el panel de Traducción (`translate_popover.py`, `translator.py`, `styles.py`)**:
+  - Botón desplegable nativo (`Gtk.MenuButton` + `Gtk.Popover`) integrado en el encabezado de **Traducción** (`EN → [Español ▾]`) para elegir al vuelo a qué idioma traducir sin abrir Ajustes.
+  - Al seleccionar un idioma (Español, English, Português, Français, Deutsch, Italiano, 日本語, 한국어, 中文, Русский o un código personalizado ya configurado), **retraduce al instante** y **persiste `translate_target_lang`** en `config.json` para todas las próximas traducciones hasta que vuelvas a cambiarlo (manteniendo además sincronizado el idioma alternativo para *Invertir* y *Ajustes*).
+  - Lista `COMMON_LANGUAGES` unificada entre `TranslatePopover` y `PreferencesWindow`, con caché del menú desplegable y protección anti-cierre al elegir idioma en Wayland/XWayland.
+
+## [1.1.5] — 2026-12-27
+### Corregido y mejorado
+- **Resiliencia del traductor frente a `HTTP 429` (`translator.py`, `translate_popover.py`, `prefs_window.py`)**:
+  - **Respaldo automático transparente con MyMemory**: cuando Google Translate responde `HTTP 429` (límite temporal) o `5xx`/error de red, PopupClip aplica un enfriamiento automático de 5 min a Google y traduce al instante mediante la API pública gratuita de MyMemory (con fragmentación segura por límite de bytes UTF-8 preservando párrafos y frases).
+  - **Caché LRU en memoria** (hasta 128 traducciones por 15 min): evita peticiones duplicadas al retraducir o invertir idiomas (*Invertir / Swap*).
+  - **Mensajes de error limpios**: nunca más muestra páginas HTML crudas (`<html><head>...`) en el popover de traducción; presenta mensajes claros y bilingües para `HTTP 429`, `401/403`, `5xx` y errores de red, mostrando acceso directo al botón **Ajustes** para cambiar de proveedor.
+  - Añadido **MyMemory (gratuito, sin clave)** como proveedor seleccionable directamente en **Ajustes → Acciones → Opciones avanzadas → Servicio de traducción**.
+
 ## [1.1.4] — 2026-12-27
 ### Corregido
 - **Lanzadores `.desktop` de GNOME siempre sincronizados al actualizar (`appimage_setup.py`, `updater.py`, `scripts/appimage-setup`)**:

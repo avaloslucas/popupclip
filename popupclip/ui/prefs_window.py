@@ -19,19 +19,9 @@ from ..appimage_setup import AppImageIntegrationStatus, get_integration_status
 from ..config import ConfigManager
 from ..i18n import tr
 from ..selection_monitor import enable_accessibility, is_accessibility_enabled
+from ..translator import COMMON_LANGUAGES
 from ..updater import UpdateInfo
 from .about_dialog import show_about_dialog
-
-COMMON_LANGUAGES = [
-    ("es", "es — Español"),
-    ("en", "en — English"),
-    ("pt", "pt — Português"),
-    ("fr", "fr — Français"),
-    ("de", "de — Deutsch"),
-    ("it", "it — Italiano"),
-    ("ja", "ja — 日本語"),
-    ("zh-CN", "zh-CN — 中文"),
-]
 
 
 def _extract_lang_code(raw: str) -> str:
@@ -347,8 +337,8 @@ class PreferencesWindow(Gtk.Window):
 
     def _make_lang_combo(self, key: str) -> Gtk.ComboBoxText:
         combo = Gtk.ComboBoxText.new_with_entry()
-        for code, label in COMMON_LANGUAGES:
-            combo.append(code, label)
+        for code, name in COMMON_LANGUAGES:
+            combo.append(code, f"{code} — {name}")
 
         def sync() -> None:
             cur = str(self._config.get(key, "es") or "es").strip()
@@ -716,7 +706,8 @@ class PreferencesWindow(Gtk.Window):
         tr_grid = self._make_group(adv_box, tr("Servicio de traducción", "Translation service"))
         r = 0
         providers = [
-            ("google", tr("Google Translate (predeterminado)", "Google Translate (default)")),
+            ("google", tr("Google Translate (con respaldo automático)", "Google Translate (with automatic fallback)")),
+            ("mymemory", tr("MyMemory (gratuito, sin clave)", "MyMemory (free, no key)")),
             ("libretranslate", "LibreTranslate"),
             ("deepl", "DeepL API"),
             ("cli", tr("Comando local (CLI)", "Local command (CLI)")),

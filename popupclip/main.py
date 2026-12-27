@@ -193,6 +193,7 @@ class PopupClipApp:
             on_open_browser=self._on_open_translate_web,
             on_swap=self._on_swap_translation,
             on_retry=lambda src: self._run_translation(src),
+            on_target_lang_changed=lambda src, lang: self._run_translation(src, explicit_target=lang),
             on_open_prefs=lambda ts: self.open_preferences(event_time=ts),
             on_close=self._on_popover_closed,
         )

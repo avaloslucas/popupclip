@@ -26,7 +26,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "strip_newlines_on_copy": False,
     "search_engine": "google",
     "custom_search_url": "https://www.google.com/search?q={query}",
-    "translate_provider": "google",  # "google" | "libretranslate" | "deepl" | "cli"
+    "translate_provider": "google",  # "google" | "mymemory" | "libretranslate" | "deepl" | "cli"
     "translate_target_lang": "es",
     "translate_secondary_lang": "en",
     "translate_api_url": "https://libretranslate.com/translate",
