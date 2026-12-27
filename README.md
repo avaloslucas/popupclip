@@ -1,32 +1,49 @@
+<div align="center">
+  <img src="assets/banner.svg" alt="PopupClip — Barra flotante inteligente para GNOME" width="100%" />
+
+  <br/><br/>
+
+  [![Español](https://img.shields.io/badge/🇪🇸_Español-Activo-6d28d9?style=for-the-badge)](README.md)
+  [![English](https://img.shields.io/badge/🇬🇧_English-Read_in_English-1e293b?style=for-the-badge)](README.en.md)
+  [![Descargar Linux](https://img.shields.io/badge/📦_Descargar_.AppImage-16a34a?style=for-the-badge)](https://github.com/avaloslucas/popupclip/releases/latest)
+
+  <br/>
+  <a href="https://github.com/avaloslucas/popupclip/releases/latest"><img src="https://img.shields.io/github/v/release/avaloslucas/popupclip?style=flat-square&color=6d28d9&label=release" alt="Release" /></a>
+  <img src="https://img.shields.io/badge/GNOME-Wayland_&_X11-4f46e5?style=flat-square" alt="GNOME" />
+  <img src="https://img.shields.io/badge/Idioma-Español_&_English-334155?style=flat-square" alt="ES/EN" />
+</div>
+
+---
+
 # PopupClip (v1.1.3)
 
-Mini barra flotante nativa para **Linux / GNOME (Wayland + XWayland)** integrada al *system tray* (`AyatanaAppIndicator3`) y al portapapeles de GNOME, sin necesidad de `gnome-extensions`. Al seleccionar texto en cualquier ventana, aparece junto al cursor una barra flotante sin robar foco con acciones instantáneas.
+**Seleccioná cualquier texto en GNOME y actuá al instante sin cambiar de ventana.** Aparece una mini barra flotante junto al cursor (sin robar foco) para traducir, buscar en la web o Wikipedia, copiar limpio, abrir enlaces, enviar fragmentos a otras aplicaciones o juntarlos en tu *Nota de Recortes* — **sin instalar extensiones de GNOME**.
 
-📦 **Descargar `.AppImage` para Linux:** [Último Release (v1.1.3)](https://github.com/avaloslucas/popupclip/releases/latest)
+## ✨ Novedades de la última versión (v1.1.3)
 
-## Novedades de la última versión (v1.1.3)
+- **Ronda integral de QA en backend, concurrencia y seguridad:** saneamiento completo de las 13 variables de entorno de AppImage al lanzar apps/CLI, bloqueo de instancia única (`fcntl.flock`), guardado atómico `0600` + `fsync` + `.json.bak`, protección contra callbacks vencidos en `SelectionMonitor` y actualizador endurecido anti *path-traversal* con detección de arquitectura.
+- **Estabilidad y pulido en GTK3 (incluye `v1.1.1`):** cambio de idioma en vivo corregido en *Ajustes*, sincronización instantánea con el *systray*, reposicionamiento exacto de los paneles de Traducción y *Enviar a otra app*, y ventana única *Acerca de*.
+- **Arranque y empaquetado más rápidos (incluye `v1.1.2`):** runtime C endurecido (`sigprocmask`, limpieza garantizada y `--appimage-extract [patrón]`), compresión rápida SquashFS `zstd` y bytecode `.pyc` precompilado. Ver historial completo en [CHANGELOG.md](CHANGELOG.md).
 
-- **Ronda integral de QA en backend, concurrencia y seguridad:** saneamiento de las 13 variables de entorno de AppImage al lanzar apps/CLI, bloqueo exclusivo de instancia única (`fcntl.flock`), guardado atómico `0600` + `fsync` + `.json.bak` en `ConfigManager`, protección contra callbacks vencidos en `SelectionMonitor` y endurecimiento del actualizador anti *path-traversal* con detección de arquitectura.
-- **Estabilidad y pulido en GTK3 (incluye `v1.1.1`):** cambio de idioma en vivo sin reiniciar corregido en `PreferencesWindow`, sincronización con el systray, reposicionamiento exacto en `TranslatePopover` y `SendToPopover`, guardia de descargas concurrentes en `UpdateDialog` y ventana única *Acerca de*.
-- **Runtime C y empaquetado acelerados (incluye `v1.1.2`):** `appimage_runtime.c` endurecido (`sigprocmask`, limpieza garantizada en señales y soporte `--appimage-extract [patrón]`), compresión rápida SquashFS `zstd`, bytecode `.pyc` precompilado y caché del runtime por SHA-256. Ver historial completo en [CHANGELOG.md](CHANGELOG.md).
+## ¿Qué podés hacer con PopupClip?
 
-## Características principales
+- **Acciones instantáneas al seleccionar texto:** traducir en línea, buscar en Google/Wikipedia, copiar texto sin formato, abrir URLs/correos o guardar recortes en tu *Nota de Recortes*.
+- **Funciona en Wayland y XWayland sin extensiones:** integrado nativamente al *system tray* para pausar, invocar con el portapapeles actual, ver historial reciente o excluir una app en 1 clic.
+- **Bilingüe en vivo:** cambiá entre **Español e Inglés** en cualquier momento sin reiniciar.
+- **Privacidad de fábrica:** los gestores de contraseñas (`KeePassXC`, `Bitwarden`, `1Password`) vienen excluidos por defecto y nunca se envía texto a internet salvo al pulsar *Buscar* o *Traducir*.
 
-- **Wayland + XWayland sin extensiones de GNOME:** combina AT-SPI2 (`object:text-selection-changed`) con `Gtk.Clipboard` (`SELECTION_PRIMARY` y opcionalmente `Ctrl+C`).
-- **Systray nativo (`AyatanaAppIndicator3`):** activar/pausar, invocar manualmente con el portapapeles actual, excluir la última app en 1 clic, historial rápido de recientes, Nota de Recortes y Preferencias.
-- **Privacidad por defecto:** los gestores de contraseñas (`KeePassXC`, `Bitwarden`, `1Password`) vienen excluidos de fábrica y nunca se envía texto a la red salvo al pulsar *Buscar* o *Traducir*.
+## Cómo instalarlo en 3 pasos (Linux / GNOME)
 
-## Instalación rápida (Linux `.AppImage`)
-
-1. Descargá `PopupClip-1.1.3-x86_64.AppImage` desde la sección [Releases](https://github.com/avaloslucas/popupclip/releases).
-2. Dale permisos de ejecución y ejecutalo:
+1. Descargá `PopupClip-1.1.3-x86_64.AppImage` desde **[Último Release (v1.1.3)](https://github.com/avaloslucas/popupclip/releases/latest)**.
+2. Dale permiso de ejecución y abrilo:
    ```bash
    chmod +x PopupClip-1.1.3-x86_64.AppImage
    ./PopupClip-1.1.3-x86_64.AppImage
    ```
-3. Desde **Preferencias → General** o el menú del **systray**, pulsá **Instalar en el sistema** para integrarlo al menú de GNOME y al inicio automático mediante [appimage-setup](https://github.com/avaloslucas/appimage-setup).
+3. Desde **Preferencias → General** o el menú del **systray**, tocá **Instalar en el sistema** para sumarlo al menú de GNOME y al inicio automático mediante **[appimage-setup](https://github.com/avaloslucas/appimage-setup)**.
 
-## Ejecución y empaquetado desde el código fuente
+<details>
+<summary><b>🛠️ Ejecución y empaquetado desde el código fuente (desarrolladores)</b></summary>
 
 ```bash
 # Ejecutar en modo desarrollo
@@ -39,11 +56,13 @@ python3 -m unittest discover -s tests -v
 ./scripts/build-appimage.sh
 ```
 
-## Apoyar el proyecto
+</details>
+
+## ❤️ Apoyar el proyecto
 
 Si este proyecto te resultó útil y querés colaborar con su desarrollo continuo, podés hacer una contribución voluntaria:
 
-[![Contribuir con PayPal](https://img.shields.io/badge/Contribuir-PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://paypal.me/lavalos84)
+[![Contribuir con PayPal](https://img.shields.io/badge/Contribuir_con_PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://paypal.me/lavalos84)
 
 ## Licencia
 
