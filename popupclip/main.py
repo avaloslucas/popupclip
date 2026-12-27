@@ -32,9 +32,13 @@ from gi.repository import Gdk, GLib, Gtk
 from . import __app_name__, __author__, __author_email__, __repo_url__, __version__
 from .actions import ActionExecutor, SendTarget
 from .appimage_setup import (
+    appimage_dir_path,
     get_integration_status,
     install_via_appimage_setup,
+    is_running_as_appimage,
+    same_path,
     sync_autostart_entry,
+    sync_desktop_launchers,
     uninstall_via_appimage_setup,
 )
 from .clipboard import ClipboardManager
@@ -60,6 +64,7 @@ from .ui.update_dialog import UpdateDialog, send_desktop_notification
 from .updater import UpdateInfo, check_for_updates, format_update_status_message, spawn_restarted_appimage
 
 UPDATE_CHECK_INITIAL_DELAY_MS = 4000
+UPDATE_CHECK_RETRY_DELAY_SEC = 30
 UPDATE_CHECK_INTERVAL_SEC = 12 * 3600
 
 
@@ -145,6 +150,8 @@ class PopupClipApp:
         self._install_busy = False
         self._uninstall_dialog_open = False
         self._checking_updates = False
+        self._check_updates_interactive = False
+        self._startup_update_retried = False
         self._prefs_sync_idle_id = 0
         self._latest_update_info: UpdateInfo | None = None
         self._update_status_text = tr(
@@ -156,6 +163,7 @@ class PopupClipApp:
         self._notified_update_version: str = ""
         self._installed_cached: bool = get_integration_status().installed
         self._startup_update_timer_id = 0
+        self._retry_update_timer_id = 0
         self._periodic_update_timer_id = 0
         self._a11y_toast_timer_id = 0
 
@@ -235,6 +243,9 @@ class PopupClipApp:
         self._config.on_change(self._on_config_changed)
         self._monitor.start()
         self._start_ipc_server()
+
+        if is_running_as_appimage():
+            GLib.idle_add(self._heal_broken_desktop_launchers)
 
         if bool(self._config.get("check_updates_on_startup", True)):
             self._startup_update_timer_id = GLib.timeout_add(
@@ -432,8 +443,31 @@ class PopupClipApp:
                 top_center=True,
             )
 
+    def _heal_broken_desktop_launchers(self) -> bool:
+        """Silently repairs stale .desktop launchers if the current AppImage replaced an older version."""
+        if not self._running or not is_running_as_appimage():
+            return GLib.SOURCE_REMOVE
+        running_path = Path(os.environ.get("APPIMAGE", "").strip())
+        if same_path(running_path.parent, appimage_dir_path()):
+            try:
+                sync_desktop_launchers(
+                    running_path,
+                    version=__version__,
+                    only_broken=True,
+                    original_gdk_backend=_ORIGINAL_GDK_BACKEND,
+                )
+            except Exception:
+                pass
+        return GLib.SOURCE_REMOVE
+
     def _on_startup_update_timer(self) -> bool:
         self._startup_update_timer_id = 0
+        if self._running and bool(self._config.get("check_updates_on_startup", True)):
+            self.check_updates(interactive=False)
+        return GLib.SOURCE_REMOVE
+
+    def _on_retry_update_timer(self) -> bool:
+        self._retry_update_timer_id = 0
         if self._running and bool(self._config.get("check_updates_on_startup", True)):
             self.check_updates(interactive=False)
         return GLib.SOURCE_REMOVE
@@ -448,22 +482,30 @@ class PopupClipApp:
 
     def check_updates(self, *, interactive: bool = True) -> None:
         if self._checking_updates:
+            if interactive:
+                self._check_updates_interactive = True
+                self._update_status_text = tr(
+                    "Buscando actualizaciones en GitHub (avaloslucas/popupclip)…",
+                    "Checking GitHub for updates (avaloslucas/popupclip)…",
+                )
+                self._refresh_system_views()
             return
         self._checking_updates = True
+        self._check_updates_interactive = interactive
         if interactive:
             self._update_status_text = tr(
                 "Buscando actualizaciones en GitHub (avaloslucas/popupclip)…",
                 "Checking GitHub for updates (avaloslucas/popupclip)…",
             )
-        self._refresh_system_views()
+            self._refresh_system_views()
 
         def worker() -> None:
             try:
                 info = check_for_updates(current_version=__version__)
-                GLib.idle_add(lambda: (self._on_update_check_done(info, None, interactive), GLib.SOURCE_REMOVE)[1])
+                GLib.idle_add(lambda: (self._on_update_check_done(info, None), GLib.SOURCE_REMOVE)[1])
             except Exception as exc:
                 err = str(exc)
-                GLib.idle_add(lambda: (self._on_update_check_done(None, err, interactive), GLib.SOURCE_REMOVE)[1])
+                GLib.idle_add(lambda: (self._on_update_check_done(None, err), GLib.SOURCE_REMOVE)[1])
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -471,19 +513,29 @@ class PopupClipApp:
         self,
         info: UpdateInfo | None,
         error: str | None,
-        interactive: bool,
     ) -> None:
         if not self._running:
             return
+        interactive = self._check_updates_interactive
         self._checking_updates = False
+        self._check_updates_interactive = False
+
         if error is not None:
             self._update_status_text = error
             self._refresh_system_views()
             if interactive:
                 self._floating_bar.show_toast(error, error=True, top_center=True)
+            elif not self._startup_update_retried and not self._retry_update_timer_id:
+                # Silent one-shot retry for transient post-login network startup
+                self._startup_update_retried = True
+                self._retry_update_timer_id = GLib.timeout_add_seconds(
+                    UPDATE_CHECK_RETRY_DELAY_SEC,
+                    self._on_retry_update_timer,
+                )
             return
 
         assert info is not None
+        self._startup_update_retried = True
         self._latest_update_info = info
         self._update_status_text = format_update_status_message(info)
         self._refresh_system_views()
@@ -505,14 +557,6 @@ class PopupClipApp:
                         cur=info.current_version,
                     ),
                     original_gdk_backend=_ORIGINAL_GDK_BACKEND,
-                )
-                self._floating_bar.show_toast(
-                    tr(
-                        "Nueva versión disponible: PopupClip v{v}",
-                        "New version available: PopupClip v{v}",
-                        v=info.latest_version,
-                    ),
-                    top_center=True,
                 )
                 self.open_update_dialog()
         elif interactive:
@@ -620,6 +664,19 @@ class PopupClipApp:
     def _on_config_changed(self, key: str, value) -> None:
         if key == "enabled" and not value:
             self._hide_all()
+        elif key == "check_updates_on_startup":
+            if value:
+                if not self._periodic_update_timer_id:
+                    self._periodic_update_timer_id = GLib.timeout_add_seconds(
+                        UPDATE_CHECK_INTERVAL_SEC,
+                        self._on_periodic_update_timer,
+                    )
+            else:
+                for attr in ("_startup_update_timer_id", "_retry_update_timer_id", "_periodic_update_timer_id"):
+                    tid = getattr(self, attr, 0)
+                    if tid:
+                        GLib.source_remove(tid)
+                        setattr(self, attr, 0)
         elif key == "ui_language":
             set_language(value)
             if self._latest_update_info is not None:
@@ -871,6 +928,9 @@ class PopupClipApp:
         if self._startup_update_timer_id:
             GLib.source_remove(self._startup_update_timer_id)
             self._startup_update_timer_id = 0
+        if self._retry_update_timer_id:
+            GLib.source_remove(self._retry_update_timer_id)
+            self._retry_update_timer_id = 0
         if self._periodic_update_timer_id:
             GLib.source_remove(self._periodic_update_timer_id)
             self._periodic_update_timer_id = 0

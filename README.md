@@ -15,15 +15,14 @@
 
 ---
 
-# PopupClip (v1.1.3)
+# PopupClip (v1.1.4)
 
 **Seleccioná cualquier texto en GNOME y actuá al instante sin cambiar de ventana.** Aparece una mini barra flotante junto al cursor (sin robar foco) para traducir, buscar en la web o Wikipedia, copiar limpio, abrir enlaces, enviar fragmentos a otras aplicaciones o juntarlos en tu *Nota de Recortes* — **sin instalar extensiones de GNOME**.
 
-## ✨ Novedades de la última versión (v1.1.3)
+## ✨ Novedades de la última versión (v1.1.4)
 
-- **Ronda integral de QA en backend, concurrencia y seguridad:** saneamiento completo de las 13 variables de entorno de AppImage al lanzar apps/CLI, bloqueo de instancia única (`fcntl.flock`), guardado atómico `0600` + `fsync` + `.json.bak`, protección contra callbacks vencidos en `SelectionMonitor` y actualizador endurecido anti *path-traversal* con detección de arquitectura.
-- **Estabilidad y pulido en GTK3 (incluye `v1.1.1`):** cambio de idioma en vivo corregido en *Ajustes*, sincronización instantánea con el *systray*, reposicionamiento exacto de los paneles de Traducción y *Enviar a otra app*, y ventana única *Acerca de*.
-- **Arranque y empaquetado más rápidos (incluye `v1.1.2`):** runtime C endurecido (`sigprocmask`, limpieza garantizada y `--appimage-extract [patrón]`), compresión rápida SquashFS `zstd` y bytecode `.pyc` precompilado. Ver historial completo en [CHANGELOG.md](CHANGELOG.md).
+- **Lanzadores `.desktop` de GNOME y autostart siempre sincronizados al actualizar (`sync_desktop_launchers()`):** reescribe atómicamente `~/.local/share/applications/` y `~/.config/autostart/`, elimina duplicados obsoletos `appimage-setup-popupclip-*.desktop`, limpia `.AppImage` viejos en `~/AppImages/`, refresca `update-desktop-database` e incluye autorreparación silenciosa al iniciar (`only_broken=True`).
+- **Chequeo silencioso de actualizaciones al iniciar (`main.py`):** 100 % silencioso si ya estás al día o sin conexión (con un único reintento a los 30 s al iniciar sesión) y notificación + ventana limpia sin toasts duplicados cuando hay nueva versión. Ver historial completo en [CHANGELOG.md](CHANGELOG.md).
 
 ## ¿Qué podés hacer con PopupClip?
 
@@ -34,11 +33,11 @@
 
 ## Cómo instalarlo en 3 pasos (Linux / GNOME)
 
-1. Descargá `PopupClip-1.1.3-x86_64.AppImage` desde **[Último Release (v1.1.3)](https://github.com/avaloslucas/popupclip/releases/latest)**.
+1. Descargá `PopupClip-1.1.4-x86_64.AppImage` desde **[Último Release (v1.1.4)](https://github.com/avaloslucas/popupclip/releases/latest)**.
 2. Dale permiso de ejecución y abrilo:
    ```bash
-   chmod +x PopupClip-1.1.3-x86_64.AppImage
-   ./PopupClip-1.1.3-x86_64.AppImage
+   chmod +x PopupClip-1.1.4-x86_64.AppImage
+   ./PopupClip-1.1.4-x86_64.AppImage
    ```
 3. Desde **Preferencias → General** o el menú del **systray**, tocá **Instalar en el sistema** para sumarlo al menú de GNOME y al inicio automático mediante **[appimage-setup](https://github.com/avaloslucas/appimage-setup)**.
 

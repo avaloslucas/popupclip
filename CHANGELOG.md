@@ -2,6 +2,18 @@
 
 Todos los cambios relevantes de **PopupClip** (autor: Avalos Lucas Seraín `<avaloslucas@gmail.com>`) se versionan siguiendo Semantic Versioning (`MAJOR.MINOR.PATCH`).
 
+## [1.1.4] — 2026-12-27
+### Corregido
+- **Lanzadores `.desktop` de GNOME siempre sincronizados al actualizar (`appimage_setup.py`, `updater.py`, `scripts/appimage-setup`)**:
+  - Nueva rutina atómica `sync_desktop_launchers()` ejecutada tras cada instalación y autoactualización (tanto en modo `appimage-setup` como en modo portable dentro de `~/AppImages/`): reescribe `Exec=`, `TryExec=`, `X-AppImage-Setup-File=`, `X-AppImage-Setup-Path=`, `X-AppImage-Version=` y `StartupWMClass=popupclip` en `~/.local/share/applications/` y `~/.config/autostart/`, elimina duplicados obsoletos `appimage-setup-popupclip-*.desktop`, limpia `.AppImage` viejos en `~/AppImages/` y refresca `update-desktop-database` para GNOME Shell.
+  - Determinación exacta del nuevo `.AppImage` instalado (`~/AppImages/<asset_name>`) evitando que un `X-AppImage-Setup-File` obsoleto haga reiniciar la versión anterior.
+  - Autorreparación silenciosa al iniciar (`only_broken=True`) si algún lanzador `.desktop` o de inicio automático apunta a una versión `.AppImage` eliminada tras una actualización externa.
+  - Sincronizado `scripts/appimage-setup` embebido con la última versión de `appimage-setup` y añadido `github-releases.githubusercontent.com` a la lista de hosts confiables de GitHub Releases.
+- **Chequeo de actualizaciones al iniciar (`main.py`)**:
+  - 100% silencioso cuando ya está al día o ante fallo de red (no muestra toasts, notificaciones ni diálogos), con un único reintento silencioso a los 30 s si la red aún se estaba conectando al iniciar sesión.
+  - Cuando existe una nueva versión, ofrece actualizar de forma limpia (notificación + ventana de actualización sin toast superpuesto duplicado) y promociona solicitudes manuales si ya hay una consulta en curso.
+  - Alternar «Buscar actualizaciones al iniciar» en Ajustes activa/cancela los temporizadores en vivo.
+
 ## [1.1.3] — 2026-12-26
 ### Corregido (Ronda integral QA Backend + UI + Runtime C + Empaquetado)
 - **Backend y concurrencia**:

@@ -25,14 +25,16 @@ from .config import xdg_cache_home
 from .i18n import tr
 from .appimage_setup import (
     APPIMAGE_NAME,
-    appimage_setup_desktop_path,
+    appimage_dir_path,
     clean_appimage_env,
+    cleanup_old_installed_appimages,
     get_integration_status,
     is_running_as_appimage,
-    patch_desktop_wm_class,
     resolve_appimage_setup_bin,
     resolve_persistent_executable,
+    same_path,
     sync_autostart_entry,
+    sync_desktop_launchers,
 )
 
 GITHUB_LATEST_RELEASE_API = (
@@ -177,7 +179,15 @@ def is_trusted_github_url(url: str) -> bool:
     if host == "github.com":
         expected = f"/{__github_owner__.lower()}/{__github_repo__.lower()}/releases/download/"
         return norm_path.lower().startswith(expected)
-    return host in ("objects.githubusercontent.com", "release-assets.githubusercontent.com") and norm_path.startswith("/")
+    return (
+        host
+        in (
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+            "github-releases.githubusercontent.com",
+        )
+        and norm_path.startswith("/")
+    )
 
 
 def parse_expected_sha256(content: str, target_filename: str) -> str | None:
@@ -522,41 +532,62 @@ def download_and_install_update(
                     tr("appimage-setup --install falló: {err}", "appimage-setup --install failed: {err}", err=detail)
                 )
 
-            updated_status = get_integration_status()
-            if not updated_status.installed_appimage_path:
-                raise RuntimeError(
-                    tr(
-                        "No se encontró el .AppImage recién instalado en ~/AppImages.",
-                        "Could not find the newly installed .AppImage in ~/AppImages.",
+            expected_dest = appimage_dir_path() / asset_name
+            if expected_dest.is_file():
+                launch_target = expected_dest
+            else:
+                updated_status = get_integration_status()
+                if not updated_status.installed_appimage_path:
+                    raise RuntimeError(
+                        tr(
+                            "No se encontró el .AppImage recién instalado en ~/AppImages.",
+                            "Could not find the newly installed .AppImage in ~/AppImages.",
+                        )
                     )
-                )
-            launch_target = Path(updated_status.installed_appimage_path)
+                launch_target = Path(updated_status.installed_appimage_path)
 
-            if old_installed is not None and old_installed.is_file():
-                try:
-                    same_target = old_installed.resolve() == launch_target.resolve()
-                except OSError:
-                    same_target = old_installed == launch_target
-                if not same_target:
-                    old_installed.unlink(missing_ok=True)
+            if old_installed is not None and old_installed.is_file() and not same_path(old_installed, launch_target):
+                old_installed.unlink(missing_ok=True)
+            cleanup_old_installed_appimages(launch_target)
 
-            patch_desktop_wm_class(appimage_setup_desktop_path())
+            # Guarantee every GNOME .desktop launcher (applications + autostart) points to the new AppImage
+            sync_desktop_launchers(
+                launch_target,
+                version=info.latest_version,
+                old_appimage=old_installed,
+                original_gdk_backend=original_gdk_backend,
+            )
             if was_autostart:
-                sync_autostart_entry(True)
+                sync_autostart_entry(True, target_appimage=launch_target)
         else:
             current_appimage = resolve_persistent_executable()
             parent = current_appimage.parent
+            in_appimage_dir = same_path(parent, appimage_dir_path())
+
+            target_path = (parent / asset_name) if (in_appimage_dir and current_appimage.name != asset_name) else current_appimage
             staged = parent / f".PopupClip.update.{uuid.uuid4().hex}.tmp"
             try:
                 shutil.copy2(downloaded_path, staged)
                 os.chmod(staged, 0o755)
-                os.replace(staged, current_appimage)
+                os.replace(staged, target_path)
             except Exception as exc:
                 staged.unlink(missing_ok=True)
                 raise RuntimeError(
-                    tr("No se pudo reemplazar {path}: {err}", "Could not replace {path}: {err}", path=current_appimage, err=exc)
+                    tr("No se pudo reemplazar {path}: {err}", "Could not replace {path}: {err}", path=target_path, err=exc)
                 ) from exc
-            launch_target = current_appimage
+
+            if target_path != current_appimage and current_appimage.is_file():
+                current_appimage.unlink(missing_ok=True)
+            if in_appimage_dir:
+                cleanup_old_installed_appimages(target_path)
+
+            launch_target = target_path
+            sync_desktop_launchers(
+                launch_target,
+                version=info.latest_version,
+                old_appimage=current_appimage,
+                original_gdk_backend=original_gdk_backend,
+            )
 
         emit("restarting", downloaded_bytes, total_bytes, tr("Reiniciando PopupClip v{v}…", "Restarting PopupClip v{v}…", v=info.latest_version))
         return launch_target

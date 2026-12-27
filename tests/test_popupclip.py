@@ -1169,6 +1169,332 @@ class TestAppImageSetupAndUpdater(unittest.TestCase):
             self.assertFalse(info.repo_published)
             self.assertIn("aún no tiene publicaciones", info.status_message)
 
+    def test_sync_desktop_launchers_updates_gnome_and_autostart_and_removes_duplicates(self):
+        from popupclip.appimage_setup import (
+            cleanup_old_installed_appimages,
+            sync_desktop_launchers,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            old_env = {k: os.environ.get(k) for k in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "APPIMAGE_DIR")}
+            os.environ["XDG_CONFIG_HOME"] = str(tmp_path / "cfg")
+            os.environ["XDG_DATA_HOME"] = str(tmp_path / "data")
+            os.environ["APPIMAGE_DIR"] = str(tmp_path / "AppImages")
+            try:
+                appimages_dir = tmp_path / "AppImages"
+                apps_dir = tmp_path / "data" / "applications"
+                autostart_dir = tmp_path / "cfg" / "autostart"
+                appimages_dir.mkdir(parents=True)
+                apps_dir.mkdir(parents=True)
+                autostart_dir.mkdir(parents=True)
+
+                old_ai = appimages_dir / "PopupClip-1.1.3-x86_64.AppImage"
+                new_ai = appimages_dir / "PopupClip-1.1.4-x86_64.AppImage"
+                other_ai = appimages_dir / "GNUSync-0.1.9-x86_64.AppImage"
+                old_ai.write_bytes(b"\x7fELFold")
+                new_ai.write_bytes(b"\x7fELFnew")
+                other_ai.write_bytes(b"\x7fELFother")
+
+                canonical = apps_dir / "appimage-setup-popupclip.desktop"
+                canonical.write_text(
+                    "[Desktop Entry]\n"
+                    "Type=Application\n"
+                    "Name=PopupClip\n"
+                    f'Exec="{old_ai}"\n'
+                    "X-AppImage-Version=1.1.3\n"
+                    f"X-AppImage-Setup-File={old_ai}\n",
+                    encoding="utf-8",
+                )
+                dup_desktop = apps_dir / "appimage-setup-popupclip-1-1-3.desktop"
+                dup_desktop.write_text(
+                    f'[Desktop Entry]\nType=Application\nName=PopupClip\nExec="{old_ai}"\n',
+                    encoding="utf-8",
+                )
+                custom_desktop = apps_dir / "popupclip.desktop"
+                custom_desktop.write_text(
+                    f'[Desktop Entry]\nType=Application\nName=PopupClip\nExec="{old_ai}" %U\n',
+                    encoding="utf-8",
+                )
+                unrelated = apps_dir / "firefox.desktop"
+                unrelated.write_text("[Desktop Entry]\nType=Application\nName=Firefox\nExec=/usr/bin/firefox %u\n", encoding="utf-8")
+
+                autostart = autostart_dir / "popupclip.desktop"
+                autostart.write_text(
+                    f'[Desktop Entry]\nType=Application\nName=PopupClip\nExec="{old_ai}"\n',
+                    encoding="utf-8",
+                )
+
+                # Cleanup removes old PopupClip AppImage but keeps new PopupClip & unrelated AppImages
+                self.assertEqual(cleanup_old_installed_appimages(new_ai), 1)
+                self.assertFalse(old_ai.exists())
+                self.assertTrue(new_ai.is_file())
+                self.assertTrue(other_ai.is_file())
+
+                # Full sync updates canonical, custom (%U preserved), autostart, removes stale duplicate, ignores Firefox
+                changed = sync_desktop_launchers(new_ai, version="1.1.4", old_appimage=old_ai)
+                self.assertGreaterEqual(changed, 4)
+                self.assertFalse(dup_desktop.exists())
+
+                canon_txt = canonical.read_text(encoding="utf-8")
+                self.assertIn(f'Exec="{new_ai}"', canon_txt)
+                self.assertIn(f"X-AppImage-Setup-File={new_ai}", canon_txt)
+                self.assertIn("X-AppImage-Version=1.1.4", canon_txt)
+                self.assertIn("StartupWMClass=popupclip", canon_txt)
+
+                self.assertIn(f'Exec="{new_ai}" %U', custom_desktop.read_text(encoding="utf-8"))
+                self.assertIn(f'Exec="{new_ai}"', autostart.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    unrelated.read_text(encoding="utf-8"),
+                    "[Desktop Entry]\nType=Application\nName=Firefox\nExec=/usr/bin/firefox %u\n",
+                )
+
+                # Self-heal (only_broken=True) is a no-op when already valid, and heals broken autostart
+                self.assertEqual(sync_desktop_launchers(new_ai, version="1.1.4", only_broken=True), 0)
+                autostart.write_text(
+                    f'[Desktop Entry]\nType=Application\nName=PopupClip\nExec="{old_ai}"\n',
+                    encoding="utf-8",
+                )
+                self.assertEqual(sync_desktop_launchers(new_ai, version="1.1.4", only_broken=True), 1)
+                self.assertIn(f'Exec="{new_ai}"', autostart.read_text(encoding="utf-8"))
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_download_and_install_update_updates_launchers_in_both_modes(self):
+        import hashlib
+        import io
+        from unittest.mock import MagicMock, patch
+        from popupclip.updater import UpdateInfo, download_and_install_update
+
+        fake_payload = b"\x7fELF" + b"0" * (20 * 1024)
+        fake_sha = hashlib.sha256(fake_payload).hexdigest()
+
+        class FakeResp(io.BytesIO):
+            def __init__(self, data: bytes):
+                super().__init__(data)
+                self.headers = {"Content-Length": str(len(data))}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                self.close()
+
+        def make_opener(asset_name: str):
+            opener = MagicMock()
+
+            def _open(req, timeout=0):
+                if req.full_url.endswith(".sha256"):
+                    return FakeResp(f"{fake_sha}  {asset_name}\n".encode("utf-8"))
+                return FakeResp(fake_payload)
+
+            opener.open.side_effect = _open
+            return opener
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            old_env = {k: os.environ.get(k) for k in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "APPIMAGE_DIR", "APPIMAGE")}
+            os.environ["XDG_CONFIG_HOME"] = str(tmp_path / "cfg")
+            os.environ["XDG_DATA_HOME"] = str(tmp_path / "data")
+            os.environ["XDG_CACHE_HOME"] = str(tmp_path / "cache")
+            os.environ["APPIMAGE_DIR"] = str(tmp_path / "AppImages")
+            try:
+                appimages_dir = tmp_path / "AppImages"
+                apps_dir = tmp_path / "data" / "applications"
+                autostart_dir = tmp_path / "cfg" / "autostart"
+                appimages_dir.mkdir(parents=True)
+                apps_dir.mkdir(parents=True)
+                autostart_dir.mkdir(parents=True)
+
+                old_ai = appimages_dir / "PopupClip-1.1.3-x86_64.AppImage"
+                old_ai.write_bytes(b"\x7fELF" + b"x" * 100)
+                os.environ["APPIMAGE"] = str(old_ai)
+
+                canonical = apps_dir / "appimage-setup-popupclip.desktop"
+                canonical.write_text(
+                    "[Desktop Entry]\nType=Application\nName=PopupClip\n"
+                    f'Exec="{old_ai}"\nX-AppImage-Version=1.1.3\nX-AppImage-Setup-File={old_ai}\n',
+                    encoding="utf-8",
+                )
+                autostart = autostart_dir / "popupclip.desktop"
+                autostart.write_text(
+                    f'[Desktop Entry]\nType=Application\nName=PopupClip\nExec="{old_ai}"\n',
+                    encoding="utf-8",
+                )
+
+                info = UpdateInfo(
+                    current_version="1.1.3",
+                    latest_version="1.1.4",
+                    update_available=True,
+                    repo_published=True,
+                    status_message="",
+                    release_name="v1.1.4",
+                    release_notes="",
+                    release_url="https://github.com/avaloslucas/popupclip/releases/tag/v1.1.4",
+                    asset_name="PopupClip-1.1.4-x86_64.AppImage",
+                    download_url="https://github.com/avaloslucas/popupclip/releases/download/v1.1.4/PopupClip-1.1.4-x86_64.AppImage",
+                    asset_size=len(fake_payload),
+                    checksum_url="https://github.com/avaloslucas/popupclip/releases/download/v1.1.4/PopupClip-1.1.4-x86_64.AppImage.sha256",
+                    can_auto_update=True,
+                )
+
+                # Mode 1: appimage-setup copies the new AppImage but (simulating a bug) forgets to update .desktop
+                def fake_setup_run(cmd, **_kw):
+                    src_dl = Path(cmd[2])
+                    dest = appimages_dir / src_dl.name
+                    dest.write_bytes(src_dl.read_bytes())
+                    res = MagicMock()
+                    res.returncode = 0
+                    res.stdout = ""
+                    res.stderr = ""
+                    return res
+
+                with (
+                    patch("popupclip.updater._trusted_opener", return_value=make_opener(info.asset_name)),
+                    patch("popupclip.updater.subprocess.run", side_effect=fake_setup_run),
+                    patch("popupclip.appimage_setup.refresh_desktop_database"),
+                ):
+                    target = download_and_install_update(info)
+
+                new_ai = appimages_dir / "PopupClip-1.1.4-x86_64.AppImage"
+                self.assertEqual(target, new_ai)
+                self.assertTrue(new_ai.is_file())
+                self.assertFalse(old_ai.exists())
+                self.assertIn(f'Exec="{new_ai}"', canonical.read_text(encoding="utf-8"))
+                self.assertIn(f"X-AppImage-Setup-File={new_ai}", canonical.read_text(encoding="utf-8"))
+                self.assertIn("X-AppImage-Version=1.1.4", canonical.read_text(encoding="utf-8"))
+                self.assertIn(f'Exec="{new_ai}"', autostart.read_text(encoding="utf-8"))
+
+                # Mode 2: fallback without appimage-setup (resolve_appimage_setup_bin -> None) still renames & syncs launchers!
+                os.environ["APPIMAGE"] = str(new_ai)
+                info2 = UpdateInfo(
+                    current_version="1.1.4",
+                    latest_version="1.1.5",
+                    update_available=True,
+                    repo_published=True,
+                    status_message="",
+                    release_name="v1.1.5",
+                    release_notes="",
+                    release_url="https://github.com/avaloslucas/popupclip/releases/tag/v1.1.5",
+                    asset_name="PopupClip-1.1.5-x86_64.AppImage",
+                    download_url="https://github.com/avaloslucas/popupclip/releases/download/v1.1.5/PopupClip-1.1.5-x86_64.AppImage",
+                    asset_size=len(fake_payload),
+                    checksum_url="https://github.com/avaloslucas/popupclip/releases/download/v1.1.5/PopupClip-1.1.5-x86_64.AppImage.sha256",
+                    can_auto_update=True,
+                )
+                with (
+                    patch("popupclip.updater._trusted_opener", return_value=make_opener(info2.asset_name)),
+                    patch("popupclip.updater.resolve_appimage_setup_bin", return_value=None),
+                    patch("popupclip.appimage_setup.refresh_desktop_database"),
+                ):
+                    target2 = download_and_install_update(info2)
+
+                ai_115 = appimages_dir / "PopupClip-1.1.5-x86_64.AppImage"
+                self.assertEqual(target2, ai_115)
+                self.assertTrue(ai_115.is_file())
+                self.assertFalse(new_ai.exists())
+                self.assertIn(f'Exec="{ai_115}"', canonical.read_text(encoding="utf-8"))
+                self.assertIn("X-AppImage-Version=1.1.5", canonical.read_text(encoding="utf-8"))
+                self.assertIn(f'Exec="{ai_115}"', autostart.read_text(encoding="utf-8"))
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_startup_update_check_silent_when_no_update_and_offers_when_available(self):
+        from unittest.mock import MagicMock, patch
+        from popupclip.main import PopupClipApp
+        from popupclip.updater import UpdateInfo
+
+        app = PopupClipApp.__new__(PopupClipApp)
+        app._running = True
+        app._checking_updates = False
+        app._check_updates_interactive = False
+        app._startup_update_retried = False
+        app._retry_update_timer_id = 0
+        app._latest_update_info = None
+        app._update_status_text = ""
+        app._notified_update_version = ""
+        app._floating_bar = MagicMock()
+        app._refresh_system_views = MagicMock()
+        app.open_update_dialog = MagicMock()
+
+        up_to_date = UpdateInfo(
+            current_version="1.1.4",
+            latest_version="1.1.4",
+            update_available=False,
+            repo_published=True,
+            status_message="",
+            release_name="v1.1.4",
+            release_notes="",
+            release_url="https://github.com/avaloslucas/popupclip/releases",
+        )
+        newer = UpdateInfo(
+            current_version="1.1.4",
+            latest_version="1.2.0",
+            update_available=True,
+            repo_published=True,
+            status_message="",
+            release_name="v1.2.0",
+            release_notes="New features",
+            release_url="https://github.com/avaloslucas/popupclip/releases/tag/v1.2.0",
+            can_auto_update=True,
+        )
+
+        with (
+            patch("popupclip.main.send_desktop_notification") as mock_notify,
+            patch("popupclip.main.GLib.timeout_add_seconds", return_value=42) as mock_retry,
+        ):
+            # 1) Startup silent check + network error -> ZERO UI, schedules one-shot silent retry
+            app._checking_updates = True
+            app._check_updates_interactive = False
+            app._on_update_check_done(None, "Network unreachable")
+            app._floating_bar.show_toast.assert_not_called()
+            mock_notify.assert_not_called()
+            app.open_update_dialog.assert_not_called()
+            self.assertEqual(mock_retry.call_count, 1)
+
+            # 2) Startup silent check + no updates -> ZERO UI
+            app._checking_updates = True
+            app._check_updates_interactive = False
+            app._on_update_check_done(up_to_date, None)
+            app._floating_bar.show_toast.assert_not_called()
+            mock_notify.assert_not_called()
+            app.open_update_dialog.assert_not_called()
+
+            # 3) Startup silent check + newer version -> offers update (notification + dialog, no redundant toast)
+            app._checking_updates = True
+            app._check_updates_interactive = False
+            app._on_update_check_done(newer, None)
+            mock_notify.assert_called_once()
+            app.open_update_dialog.assert_called_once()
+            app._floating_bar.show_toast.assert_not_called()
+
+            # 4) Subsequent silent periodic check for same version -> does not spam user again
+            app._checking_updates = True
+            app._check_updates_interactive = False
+            app._on_update_check_done(newer, None)
+            self.assertEqual(mock_notify.call_count, 1)
+            self.assertEqual(app.open_update_dialog.call_count, 1)
+
+            # 5) Manual interactive check when up-to-date -> shows toast feedback
+            app._checking_updates = True
+            app._check_updates_interactive = True
+            app._on_update_check_done(up_to_date, None)
+            app._floating_bar.show_toast.assert_called_once()
+
+            # 6) Manual click while silent check in-flight upgrades interactive flag
+            app._checking_updates = True
+            app._check_updates_interactive = False
+            app.check_updates(interactive=True)
+            self.assertTrue(app._check_updates_interactive)
+
 
 if __name__ == "__main__":
     unittest.main()
