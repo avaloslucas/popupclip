@@ -1,0 +1,114 @@
+{
+  "schema_version": 1,
+  "project": "PopupClip",
+  "rules": [
+    {
+      "id": "wayland-force-gdk-backend",
+      "date": "2027-01-01",
+      "category": "wayland",
+      "description": "platform.py debe forzar GDK_BACKEND=wayland y precargar libgtk-layer-shell.so.0 antes de inicializar GTK",
+      "type": "regex_present",
+      "path": "popupclip/platform.py",
+      "pattern": "os\\.environ\\[\"GDK_BACKEND\"\\]\\s*=\\s*\"wayland\""
+    },
+    {
+      "id": "wayland-no-x11-backend",
+      "date": "2027-01-01",
+      "category": "wayland",
+      "description": "PopupClip 2.0+ es 100% Wayland nativo: prohibido reactivar GDK_BACKEND=x11 o POPUPCLIP_BACKEND=x11 en popupclip/",
+      "type": "regex_absent",
+      "path": "popupclip",
+      "pattern": "(GDK_BACKEND[\"']?\\s*[:=]\\s*[\"']x11[\"']|POPUPCLIP_BACKEND)"
+    },
+    {
+      "id": "wayland-no-focus-helper",
+      "date": "2027-01-01",
+      "category": "clipboard",
+      "description": "Prohibido reintroducir la ventana fantasma XWayland _focus_helper en clipboard.py",
+      "type": "regex_absent",
+      "path": "popupclip",
+      "pattern": "_focus_helper|_commit_x11_clipboard"
+    },
+    {
+      "id": "wayland-no-gtk-statusicon",
+      "date": "2027-01-01",
+      "category": "wayland",
+      "description": "tray.py debe usar StatusNotifierItem (AyatanaAppIndicator3/AppIndicator3), nunca Gtk.StatusIcon legado de X11",
+      "type": "regex_absent",
+      "path": "popupclip",
+      "pattern": "StatusIcon"
+    },
+    {
+      "id": "wayland-no-windowtype-popup",
+      "date": "2027-01-01",
+      "category": "wayland",
+      "description": "GtkLayerShell requiere Gtk.WindowType.TOPLEVEL; prohibido usar Gtk.WindowType.POPUP",
+      "type": "regex_absent",
+      "path": "popupclip",
+      "pattern": "WindowType\\.POPUP"
+    },
+    {
+      "id": "wayland-primary-clear-detection",
+      "date": "2026-12-31",
+      "category": "lifecycle",
+      "description": "wl-paste --primary --watch no dispara al vaciar PRIMARY; debe existir has_wl_primary_selection para cerrar al desseleccionar",
+      "type": "regex_present",
+      "path": "popupclip/selection_monitor.py",
+      "pattern": "has_wl_primary_selection"
+    },
+    {
+      "id": "wayland-active-window-id-tracking",
+      "date": "2026-12-31",
+      "category": "lifecycle",
+      "description": "El seguimiento de foco debe usar ID unico de ventana activa (query_compositor_active_window_id) para distinguir multiples ventanas de la misma app",
+      "type": "regex_present",
+      "path": "popupclip/selection_monitor.py",
+      "pattern": "query_compositor_active_window_id"
+    },
+    {
+      "id": "a11y-freedesktop-dbus",
+      "date": "2026-12-31",
+      "category": "a11y",
+      "description": "La accesibilidad AT-SPI2 debe consultarse/activarse via Freedesktop org.a11y.Status antes de depender de GNOME gsettings",
+      "type": "regex_present",
+      "path": "popupclip/platform.py",
+      "pattern": "org\\.a11y\\.Status"
+    },
+    {
+      "id": "standalone-no-gnome-extensions",
+      "date": "2027-01-01",
+      "category": "architecture",
+      "description": "Regla permanente: PopupClip es 100% standalone y no puede invocar gnome-extensions ni org.gnome.Shell.Extensions",
+      "type": "regex_absent",
+      "path": "popupclip",
+      "pattern": "[\"']gnome-extensions[\"']|org\\.gnome\\.Shell\\.Extensions"
+    },
+    {
+      "id": "security-clean-appimage-env",
+      "date": "2026-12-26",
+      "category": "security",
+      "description": "Las apps hijas y utilidades del sistema deben limpiar variables inyectadas por AppImage mediante clean_appimage_env",
+      "type": "regex_present",
+      "path": "popupclip/appimage_setup.py",
+      "pattern": "def clean_appimage_env\\("
+    },
+    {
+      "id": "security-config-atomic-600",
+      "date": "2026-12-26",
+      "category": "security",
+      "description": "ConfigManager debe guardar config.json de forma atomica con permisos 0o600",
+      "type": "regex_present",
+      "path": "popupclip/config.py",
+      "pattern": "0o600"
+    },
+    {
+      "id": "i18n-bilingual-helper",
+      "date": "2026-12-26",
+      "category": "i18n",
+      "description": "El soporte bilingue ES/EN en vivo debe exponerse mediante popupclip.i18n.tr()",
+      "type": "regex_present",
+      "path": "popupclip/i18n.py",
+      "pattern": "def tr\\("
+    }
+  ]
+}

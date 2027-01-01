@@ -1,9 +1,9 @@
-"""Main standalone PopupClip application (NO gnome-extensions required).
+"""Main standalone PopupClip application (100% Native Wayland, NO gnome-extensions).
 
-Forces XWayland (`GDK_BACKEND=x11`) strictly for PopupClip itself so floating
-popups position accurately on GNOME Wayland and AyatanaAppIndicator3 integrates
-with the GNOME systray, while sanitizing child environments so launched apps
-run natively on Wayland.
+Runs natively on Wayland (`GDK_BACKEND=wayland`) using GtkLayerShell (`wlr-layer-shell`),
+Wayland `data-control` (`wl-paste`/`wl-copy`), AT-SPI2, and StatusNotifierItem systray
+(`AyatanaAppIndicator3` / `AppIndicator3`). Child environments are sanitized so launched
+apps inherit the user's native environment cleanly.
 """
 
 from __future__ import annotations
@@ -18,9 +18,11 @@ import threading
 from pathlib import Path
 from typing import Callable
 
-# Save original GDK_BACKEND so child apps launched by PopupClip run natively on Wayland
-_ORIGINAL_GDK_BACKEND = os.environ.get("GDK_BACKEND")
-os.environ["GDK_BACKEND"] = "x11"
+from .platform import bootstrap_platform_backend, get_original_gdk_backend, is_layer_shell_active
+
+# Configure GDK_BACKEND & preload libgtk-layer-shell BEFORE importing Gtk/Gdk
+_SESSION_INFO = bootstrap_platform_backend()
+_ORIGINAL_GDK_BACKEND = get_original_gdk_backend()
 
 import gi
 
@@ -44,6 +46,7 @@ from .appimage_setup import (
 from .clipboard import ClipboardManager
 from .config import ConfigManager
 from .i18n import set_language, tr
+from .positioning import primary_monitor_anchor
 from .selection_monitor import (
     SelectionMonitor,
     enable_accessibility,
@@ -167,13 +170,13 @@ class PopupClipApp:
         self._periodic_update_timer_id = 0
         self._a11y_toast_timer_id = 0
 
-        # Ensure GNOME accessibility (AT-SPI2) is enabled so Wayland apps emit text-selection events
+        # Ensure desktop accessibility (AT-SPI2) is enabled so Wayland apps emit text-selection events
         if not is_accessibility_enabled():
             if enable_accessibility():
                 self._a11y_just_enabled = True
                 print(
-                    "[PopupClip] Accesibilidad GNOME (AT-SPI2) activada automáticamente para detectar "
-                    "selecciones en Wayland. Si Chrome/Firefox ya estaban abiertos, reinícialos una vez."
+                    "[PopupClip] Accesibilidad del escritorio (AT-SPI2) activada automáticamente para detectar "
+                    "selecciones de texto. Si Chrome/Firefox ya estaban abiertos, reinícialos una vez."
                 )
 
         self._floating_bar = FloatingBar(
@@ -216,6 +219,7 @@ class PopupClipApp:
             is_bar_hovered=lambda: self._floating_bar.hovered,
             is_point_on_any_popup=self._is_point_on_any_popup,
             has_any_popup_visible=self._has_any_popup_visible,
+            has_popover_visible=self._has_popover_visible,
         )
 
         self._tray = TrayIndicator(
@@ -264,8 +268,8 @@ class PopupClipApp:
                 if self._running:
                     self._floating_bar.show_toast(
                         tr(
-                            "Accesibilidad GNOME activada — reinicia Chrome/Firefox una vez para detectar selección",
-                            "GNOME accessibility enabled — restart Chrome/Firefox once to detect text selection",
+                            "Accesibilidad activada — reinicia Chrome/Firefox una vez para detectar selección",
+                            "Accessibility enabled — restart Chrome/Firefox once to detect text selection",
                         ),
                         top_center=True,
                     )
@@ -276,7 +280,12 @@ class PopupClipApp:
         if open_prefs_on_start:
             GLib.idle_add(lambda: (self.open_preferences(), False)[1])
 
-        print("[PopupClip] Iniciado en systray (Wayland + XWayland). Selecciona texto para ver la barra.")
+        mode_label = (
+            f"Wayland + LayerShell ({_SESSION_INFO.compositor})"
+            if is_layer_shell_active()
+            else f"Wayland ({_SESSION_INFO.compositor})"
+        )
+        print(f"[PopupClip] Iniciado en systray [{mode_label}]. Selecciona texto para ver la barra.")
 
     def _on_popover_closed(self) -> None:
         self._translator.cancel()
@@ -298,8 +307,11 @@ class PopupClipApp:
         self._actions.scratchpad.clear()
         self._floating_bar.show_toast(tr("Nota de Recortes limpiada ✓", "Clippings Note cleared ✓"), top_center=True)
 
+    def _has_popover_visible(self) -> bool:
+        return self._translate_popover.visible or self._send_to_popover.visible
+
     def _has_any_popup_visible(self) -> bool:
-        return self._floating_bar.visible or self._translate_popover.visible or self._send_to_popover.visible
+        return self._floating_bar.visible or self._has_popover_visible()
 
     def _is_point_on_any_popup(self, mx: int, my: int) -> bool:
         return self._translate_popover.contains_point(mx, my) or self._send_to_popover.contains_point(mx, my)
@@ -712,19 +724,30 @@ class PopupClipApp:
         self._tray.schedule_rebuild()
         self._show_bar_for_text(text, x, y, bottom_y)
 
-    def _on_selection_cleared(self) -> None:
+    def _on_selection_cleared(self, *, focus_lost: bool = False) -> None:
         # Always hide FloatingBar on a genuine deselect / click-outside / window-deactivation.
-        # Also dismiss unfocused, non-pinned popovers if Mutter denied them initial keyboard focus.
-        if self._translate_popover.can_dismiss_on_selection_clear:
+        # Dismiss non-pinned popovers immediately on compositor focus loss (window/workspace switch),
+        # or if they never held focus.
+        if (
+            self._translate_popover.can_dismiss_on_focus_loss
+            if focus_lost
+            else self._translate_popover.can_dismiss_on_selection_clear
+        ):
             self._translate_popover.hide()
-        if self._send_to_popover.can_dismiss_on_selection_clear:
+        if (
+            self._send_to_popover.can_dismiss_on_focus_loss
+            if focus_lost
+            else self._send_to_popover.can_dismiss_on_selection_clear
+        ):
             self._send_to_popover.hide()
-        if not self._translate_popover.visible and not self._send_to_popover.visible:
+        if not self._has_popover_visible():
             if self._floating_bar.visible:
                 self._floating_bar.hide()
 
     def _on_select_history_item(self, text: str) -> None:
         x, y, _ = get_pointer_position_and_state()
+        if x == 0 and y == 0:
+            x, y = primary_monitor_anchor(y_offset=110)
         self._show_bar_for_text(text, x, y, y)
 
     def _show_bar_for_text(self, text: str, x: int, y: int, bottom_y: int | None = None) -> None:
@@ -839,8 +862,8 @@ class PopupClipApp:
         event_time: int,
         finish_hide: Callable[[], None],
     ) -> None:
-        # Sync text to GNOME clipboard WHILE SendToPopover still holds XWayland focus,
-        # then hide popover and run UNO/AT-SPI sequential dispatch asynchronously off the main thread!
+        # Sync text to the Wayland clipboard before hiding SendToPopover,
+        # then run UNO/AT-SPI sequential dispatch asynchronously off the main thread!
         def after_clipboard_sync() -> None:
             if not self._running:
                 return
@@ -981,8 +1004,8 @@ def main(argv: list[str] | None = None) -> int:
     set_language("auto")
     parser = argparse.ArgumentParser(
         description=tr(
-            "{app} {ver} — Barra flotante al seleccionar texto para GNOME ({author})",
-            "{app} {ver} — Floating text-action bar for GNOME ({author})",
+            "{app} {ver} — Barra flotante al seleccionar texto 100% Wayland ({author})",
+            "{app} {ver} — 100% Wayland floating text-action bar ({author})",
             app=__app_name__,
             ver=__version__,
             author=__author__,
@@ -1006,6 +1029,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.about and _send_ipc_command("about"):
         return 0
+
+    if not _SESSION_INFO.has_wayland:
+        print(
+            tr(
+                "[PopupClip] Error: PopupClip v{v} requiere una sesión Wayland activa (WAYLAND_DISPLAY no definido).",
+                "[PopupClip] Error: PopupClip v{v} requires an active Wayland session (WAYLAND_DISPLAY not set).",
+                v=__version__,
+            ),
+            file=sys.stderr,
+        )
+        return 1
 
     lock_fd = _acquire_instance_lock()
     if lock_fd is None:

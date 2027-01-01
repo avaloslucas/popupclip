@@ -61,6 +61,7 @@ from popupclip.updater import (
 class FakeClipboard:
     def __init__(self):
         self.last = ""
+        self.history: list[str] = []
 
     def copy_plain_text(self, text: str, **_kwargs) -> str:
         self.last = clean_plain_text(text)
@@ -68,6 +69,9 @@ class FakeClipboard:
 
     def write_clipboard(self, text: str, **_kwargs) -> None:
         self.last = text
+
+    def record_history(self, text: str) -> None:
+        self.history.append(text)
 
 
 class FakeDesktopAppInfo:
@@ -147,8 +151,8 @@ class TestTextAnalyzer(unittest.TestCase):
         self.assertEqual(email_res.emails, ["soporte@ejemplo.org"])
         self.assertEqual(email_res.primary_target.uri, "mailto:soporte@ejemplo.org")
 
-        path_res = extract_targets("/home/lucas/Proyectos/popupclip")
-        self.assertEqual(path_res.paths, ["/home/lucas/Proyectos/popupclip"])
+        path_res = extract_targets("/home/user/Proyectos/popupclip")
+        self.assertEqual(path_res.paths, ["/home/user/Proyectos/popupclip"])
         self.assertEqual(path_res.primary_target.type, "path")
 
     def test_truncate_preview(self):
@@ -216,7 +220,7 @@ class TestConfigAndSecurity(unittest.TestCase):
             (1.0, 1.0),
         )
 
-        # 2) GNOME xwayland-native-scaling + 125% fractional scaling:
+        # 2) Fractional scaling mismatch (e.g. 1920x1080 GDK vs 1536x864 logical at 125%):
         # GDK sees 1920x1080, Shell logical is 1536x864, Chrome AT-SPI reports logical coords
         sx, sy = compute_coordinate_scale(
             gdk_total_w=1920,
@@ -268,7 +272,10 @@ class TestConfigAndSecurity(unittest.TestCase):
             def get_component_iface(self):
                 return None
 
-        anchor = extract_atspi_selection_anchor(FakeSource(), FakeText(), 0, 10, shell_screen_size=(1920, 1080))
+        from unittest.mock import patch
+
+        with patch("popupclip.positioning.get_gdk_screen_metrics", return_value=(1920, 1080, 1)):
+            anchor = extract_atspi_selection_anchor(FakeSource(), FakeText(), 0, 10, shell_screen_size=(1920, 1080))
         self.assertIsNotNone(anchor)
         self.assertEqual(anchor.method, "char_extents")
         self.assertEqual(anchor.x, 465)
@@ -290,7 +297,7 @@ class TestConfigAndSecurity(unittest.TestCase):
         self.assertAlmostEqual(sx3, 0.5, places=2)
         self.assertAlmostEqual(sy3, 0.5, places=2)
 
-        # 6) Anti-climbing: XWayland pointer inside PopupClip's own last FloatingBar rect is rejected
+        # 6) Anti-climbing: pointer inside PopupClip's own last FloatingBar rect is rejected
         from popupclip.positioning import is_point_inside_rects
 
         own_bar_rect = [(400, 520, 420, 42)]
@@ -308,7 +315,10 @@ class TestConfigAndSecurity(unittest.TestCase):
             def get_range_extents(self, _s, _e, _coord):
                 return FakeRect(0, 0, 0, 0)
 
-        anchor_ufffc = extract_atspi_selection_anchor(FakeSource(), FakeUfffcText(), 0, 10, shell_screen_size=(1920, 1080))
+        with patch("popupclip.positioning.get_gdk_screen_metrics", return_value=(1920, 1080, 1)):
+            anchor_ufffc = extract_atspi_selection_anchor(
+                FakeSource(), FakeUfffcText(), 0, 10, shell_screen_size=(1920, 1080)
+            )
         self.assertIsNotNone(anchor_ufffc)
         self.assertEqual(anchor_ufffc.method, "char_extents")
         self.assertEqual(anchor_ufffc.top_y, 450)
@@ -1217,7 +1227,7 @@ class TestAppImageSetupAndUpdater(unittest.TestCase):
             original_gdk_backend="wayland",
             base_env={
                 "APPDIR": "/tmp/.mount_PopupClip_abc",
-                "APPIMAGE": "/home/lucas/AppImages/PopupClip.AppImage",
+                "APPIMAGE": "/home/user/AppImages/PopupClip.AppImage",
                 "GDK_BACKEND": "x11",
                 "PYTHONPATH": "/tmp/.mount_PopupClip_abc/usr/lib/popupclip:/opt/custom",
                 "XDG_DATA_DIRS": "/tmp/.mount_PopupClip_abc/usr/share:/usr/share",
@@ -1647,6 +1657,381 @@ class TestAppImageSetupAndUpdater(unittest.TestCase):
             app._check_updates_interactive = False
             app.check_updates(interactive=True)
             self.assertTrue(app._check_updates_interactive)
+
+
+class TestUniversalPlatformLayer(unittest.TestCase):
+    def test_detect_session_info_across_wayland_compositors(self):
+        from popupclip.platform import detect_session_info
+
+        # 1) Hyprland with GtkLayerShell & wl-paste -> native Wayland + LayerShell + wl-clipboard
+        hypr = detect_session_info(
+            {
+                "WAYLAND_DISPLAY": "wayland-1",
+                "HYPRLAND_INSTANCE_SIGNATURE": "abc_123",
+                "XDG_CURRENT_DESKTOP": "AvalOSDE",
+            },
+            layer_shell_available=True,
+            wl_paste_available=True,
+        )
+        self.assertEqual(hypr.session_type, "wayland")
+        self.assertEqual(hypr.compositor, "hyprland")
+        self.assertEqual(hypr.gdk_backend, "wayland")
+        self.assertTrue(hypr.has_wayland)
+        self.assertTrue(hypr.prefer_layer_shell)
+        self.assertTrue(hypr.use_wl_clipboard)
+
+        # 2) Hyprland WITHOUT GtkLayerShell -> still 100% Wayland, keeps wl-clipboard
+        hypr_no_ls = detect_session_info(
+            {
+                "WAYLAND_DISPLAY": "wayland-1",
+                "HYPRLAND_INSTANCE_SIGNATURE": "abc_123",
+            },
+            layer_shell_available=False,
+            wl_paste_available=True,
+        )
+        self.assertEqual(hypr_no_ls.gdk_backend, "wayland")
+        self.assertFalse(hypr_no_ls.prefer_layer_shell)
+        self.assertTrue(hypr_no_ls.use_wl_clipboard)
+
+        # 3) GNOME Wayland (Mutter) -> 100% native Wayland (no LayerShell protocol in Mutter)
+        gnome = detect_session_info(
+            {
+                "WAYLAND_DISPLAY": "wayland-0",
+                "XDG_CURRENT_DESKTOP": "ubuntu:GNOME",
+            },
+            layer_shell_available=True,
+            wl_paste_available=True,
+        )
+        self.assertEqual(gnome.compositor, "gnome")
+        self.assertEqual(gnome.gdk_backend, "wayland")
+        self.assertFalse(gnome.prefer_layer_shell)
+        self.assertFalse(gnome.use_wl_clipboard)
+
+        # 4) KDE Plasma Wayland -> native Wayland + LayerShell + wl-clipboard
+        kde = detect_session_info(
+            {
+                "WAYLAND_DISPLAY": "wayland-0",
+                "KDE_FULL_SESSION": "true",
+                "XDG_CURRENT_DESKTOP": "KDE",
+            },
+            layer_shell_available=True,
+            wl_paste_available=True,
+        )
+        self.assertEqual(kde.compositor, "kde")
+        self.assertEqual(kde.gdk_backend, "wayland")
+        self.assertTrue(kde.prefer_layer_shell)
+        self.assertTrue(kde.use_wl_clipboard)
+
+        # 5) Sway, Niri, COSMIC & wlroots compositors -> native Wayland + LayerShell + wl-clipboard
+        for env_map, expected_comp in (
+            ({"WAYLAND_DISPLAY": "wayland-1", "SWAYSOCK": "/run/user/1000/sway.sock"}, "sway"),
+            ({"WAYLAND_DISPLAY": "wayland-1", "NIRI_SOCKET": "/run/user/1000/niri.sock"}, "niri"),
+            ({"WAYLAND_DISPLAY": "wayland-1", "XDG_CURRENT_DESKTOP": "COSMIC"}, "cosmic"),
+            ({"WAYLAND_DISPLAY": "wayland-1", "XDG_CURRENT_DESKTOP": "river"}, "wlroots"),
+        ):
+            info = detect_session_info(env_map, layer_shell_available=True, wl_paste_available=True)
+            self.assertEqual(info.compositor, expected_comp)
+            self.assertEqual(info.gdk_backend, "wayland")
+            self.assertTrue(info.prefer_layer_shell)
+            self.assertTrue(info.use_wl_clipboard)
+
+        # 6) Missing WAYLAND_DISPLAY -> has_wayland=False, gdk_backend still "wayland"
+        no_wl = detect_session_info(
+            {"XDG_CURRENT_DESKTOP": "XFCE"},
+            layer_shell_available=True,
+            wl_paste_available=True,
+        )
+        self.assertFalse(no_wl.has_wayland)
+        self.assertEqual(no_wl.gdk_backend, "wayland")
+        self.assertFalse(no_wl.prefer_layer_shell)
+        self.assertFalse(no_wl.use_wl_clipboard)
+
+    def test_clipboard_manager_is_pure_wayland(self):
+        from popupclip.clipboard import ClipboardManager
+
+        self.assertFalse(hasattr(ClipboardManager, "_commit_x11_clipboard"))
+
+    def test_hyprland_workarea_and_sway_tree_helpers(self):
+        from unittest.mock import patch
+        from popupclip.platform import (
+            SessionInfo,
+            _find_sway_focused_node,
+            get_compositor_monitor_workarea,
+        )
+
+        hypr_info = SessionInfo("wayland", "hyprland", "Hyprland", "wayland-1", True, "wayland", True, True)
+        fake_mons = [
+            {
+                "name": "eDP-1",
+                "x": 0,
+                "y": 0,
+                "width": 2880,
+                "height": 1800,
+                "scale": 2.0,
+                "transform": 0,
+                "reserved": [0, 32, 0, 48],
+                "focused": True,
+            },
+            {
+                "name": "DP-1",
+                "x": 1440,
+                "y": 0,
+                "width": 1920,
+                "height": 1080,
+                "scale": 1.0,
+                "transform": 1,  # rotated 90 deg -> 1080x1920 logical
+                "reserved": [0, 0, 0, 0],
+                "focused": False,
+            },
+        ]
+        with (
+            patch("popupclip.platform.get_session_info", return_value=hypr_info),
+            patch("popupclip.platform.query_hyprland_monitors", return_value=fake_mons),
+        ):
+            self.assertEqual(get_compositor_monitor_workarea(500, 400), (0, 32, 1440, 820))
+            self.assertEqual(get_compositor_monitor_workarea(1600, 500), (1440, 0, 1080, 1920))
+
+        sway_tree = {
+            "type": "root",
+            "nodes": [
+                {
+                    "type": "output",
+                    "nodes": [
+                        {
+                            "type": "con",
+                            "focused": True,
+                            "app_id": "foot",
+                            "rect": {"x": 100, "y": 40, "width": 800, "height": 600},
+                        }
+                    ],
+                }
+            ],
+        }
+        focused = _find_sway_focused_node(sway_tree)
+        self.assertIsNotNone(focused)
+        self.assertEqual(focused["app_id"], "foot")
+
+    def test_selection_monitor_compositor_pointer_exclusion_and_window_dismiss(self):
+        from unittest.mock import patch
+        from popupclip.selection_monitor import SelectionMonitor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConfigManager(Path(tmp) / "config.json")
+            cfg.set("excluded_apps", ["keepassxc"])
+            emitted: list[tuple] = []
+            cleared: list[int] = []
+            popup_vis = {"on": False}
+
+            mon = SelectionMonitor(
+                cfg,
+                FakeClipboard(),
+                on_selection=lambda t, x, y, by, kind: emitted.append((t, x, y, by, kind)),
+                on_selection_cleared=lambda: cleared.append(1),
+                has_any_popup_visible=lambda: popup_vis["on"],
+            )
+
+            # 1) Live compositor pointer is used as primary fallback anchor
+            with patch("popupclip.selection_monitor.query_compositor_pointer", return_value=(912, 540)):
+                anchor = mon._resolve_fallback_anchor()
+                self.assertEqual(anchor.method, "compositor_pointer")
+                self.assertEqual((anchor.x, anchor.top_y), (912, 540))
+
+            # 2) Excluded app discovered via compositor IPC suppresses emission
+            mon._pending_payload = ("secret-pass", None, "primary", "")
+            with (
+                patch("popupclip.selection_monitor.query_compositor_active_window", return_value=("KeePassXC", (0, 0, 800, 600))),
+                patch("popupclip.selection_monitor.query_compositor_pointer", return_value=(400, 300)),
+            ):
+                mon._flush_pending()
+            self.assertEqual(emitted, [])
+
+            # 3) Non-excluded terminal emits at live compositor pointer & tracks last_app_name
+            mon._pending_payload = ("hello hyprland", None, "primary", "")
+            with (
+                patch("popupclip.selection_monitor.query_compositor_active_window", return_value=("foot", (100, 40, 700, 600))),
+                patch("popupclip.selection_monitor.query_compositor_pointer", return_value=(320, 260)),
+            ):
+                mon._flush_pending()
+            self.assertEqual(len(emitted), 1)
+            self.assertEqual(emitted[0][:3], ("hello hyprland", 320, 260))
+            self.assertEqual(mon.last_app_name, "foot")
+
+            # 4) Window switch event from compositor dismisses visible popup after grace window
+            popup_vis["on"] = True
+            mon._last_emitted_at = 0.0
+            mon._on_compositor_window_changed("firefox")
+            self.assertEqual(len(cleared), 1)
+            self.assertEqual(mon.last_app_name, "firefox")
+            mon.stop()
+
+    def test_wayland_active_watch_dismisses_on_window_id_change_and_pointer_escape(self):
+        import time
+        from unittest.mock import patch
+        from popupclip.selection_monitor import (
+            UNTRACKED_HOVER_LEAVE_DISMISS_SEC,
+            UNTRACKED_IDLE_DISMISS_SEC,
+            UNTRACKED_POINTER_GRACE_SEC,
+            SelectionMonitor,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConfigManager(Path(tmp) / "config.json")
+            cleared_flags: list[bool] = []
+            hovered = {"on": False}
+            popup_vis = {"on": True}
+            popover_vis = {"on": False}
+
+            mon = SelectionMonitor(
+                cfg,
+                FakeClipboard(),
+                on_selection=lambda *_a: None,
+                on_selection_cleared=lambda focus_lost=False: cleared_flags.append(bool(focus_lost)),
+                is_bar_hovered=lambda: hovered["on"],
+                has_any_popup_visible=lambda: popup_vis["on"],
+                has_popover_visible=lambda: popover_vis["on"],
+            )
+
+            # 1) Switching between two windows of the SAME class (e.g. 2x foot: 0x1 -> 0x2) dismisses with focus_lost=True
+            mon._active_window_id = "0x1111"
+            with patch("popupclip.selection_monitor.query_compositor_active_window_id", return_value="0x2222"):
+                mon._poll_active_selection()
+            self.assertEqual(cleared_flags, [True])
+
+            # 2) Same window stays focused + non-AT-SPI terminal: moving cursor far away from selection & bar dismisses
+            mon._active_window_id = "0x2222"
+            mon._active_anchor_xy = (400, 400)
+            mon._current_own_rect = (300, 340, 220, 44)
+            mon._untracked_shown_at = time.monotonic() - (UNTRACKED_POINTER_GRACE_SEC + 0.2)
+            mon._untracked_unhovered_since = time.monotonic()
+            mon._untracked_was_hovered = False
+            with (
+                patch("popupclip.selection_monitor.query_compositor_active_window_id", return_value="0x2222"),
+                patch("popupclip.selection_monitor.query_compositor_pointer", return_value=(420, 360)),
+            ):
+                mon._poll_active_selection()
+            self.assertEqual(len(cleared_flags), 1, "Must NOT dismiss while cursor is near selection/bar")
+
+            with (
+                patch("popupclip.selection_monitor.query_compositor_active_window_id", return_value="0x2222"),
+                patch("popupclip.selection_monitor.query_compositor_pointer", return_value=(900, 820)),
+            ):
+                mon._poll_active_selection()
+            self.assertEqual(len(cleared_flags), 2, "Must dismiss when cursor moves far away in non-AT-SPI app")
+
+            # 3) Hovering bar pauses untracked dismiss; leaving bar for > grace dismisses
+            hovered["on"] = True
+            mon._untracked_unhovered_since = time.monotonic() - 10.0
+            with (
+                patch("popupclip.selection_monitor.query_compositor_active_window_id", return_value="0x2222"),
+                patch("popupclip.selection_monitor.query_compositor_pointer", return_value=(900, 820)),
+            ):
+                mon._poll_active_selection()
+            self.assertEqual(len(cleared_flags), 2)
+            self.assertTrue(mon._untracked_was_hovered)
+
+            hovered["on"] = False
+            mon._untracked_unhovered_since = time.monotonic() - (UNTRACKED_HOVER_LEAVE_DISMISS_SEC + 0.1)
+            with patch("popupclip.selection_monitor.query_compositor_active_window_id", return_value="0x2222"):
+                mon._poll_active_selection()
+            self.assertEqual(len(cleared_flags), 3)
+
+            # 4) Idle fallback in non-AT-SPI app (no pointer escape, never hovered)
+            mon._untracked_was_hovered = False
+            mon._untracked_shown_at = time.monotonic() - (UNTRACKED_IDLE_DISMISS_SEC + 0.2)
+            mon._untracked_unhovered_since = time.monotonic() - (UNTRACKED_IDLE_DISMISS_SEC + 0.2)
+            with (
+                patch("popupclip.selection_monitor.query_compositor_active_window_id", return_value="0x2222"),
+                patch("popupclip.selection_monitor.query_compositor_pointer", return_value=None),
+            ):
+                mon._poll_active_selection()
+            self.assertEqual(len(cleared_flags), 4)
+            mon.stop()
+
+
+class TestSelfLearningFixit(unittest.TestCase):
+    def test_fixit_rules_schema_and_learn_workflow(self):
+        import json
+        import shutil
+        import subprocess
+
+        repo_root = Path(__file__).resolve().parent.parent
+        rules_file = repo_root / "scripts" / "fixit_rules.json"
+        fixit_sh = repo_root / "scripts" / "fixit.sh"
+        self.assertTrue(rules_file.is_file())
+        self.assertTrue(fixit_sh.is_file())
+
+        data = json.loads(rules_file.read_text(encoding="utf-8"))
+        self.assertEqual(data.get("schema_version"), 1)
+        rules = data.get("rules", [])
+        self.assertGreaterEqual(len(rules), 10)
+        ids = [r["id"] for r in rules]
+        self.assertEqual(len(ids), len(set(ids)), "Rule IDs must be unique")
+
+        # Exercise --learn inside an isolated sandbox copy without mutating the repo
+        with tempfile.TemporaryDirectory() as tmp:
+            sandbox = Path(tmp) / "repo"
+            (sandbox / "scripts").mkdir(parents=True)
+            (sandbox / "popupclip").mkdir(parents=True)
+            shutil.copy2(fixit_sh, sandbox / "scripts" / "fixit.sh")
+            os.chmod(sandbox / "scripts" / "fixit.sh", 0o755)
+            (sandbox / "scripts" / "fixit_rules.json").write_text(
+                json.dumps({"schema_version": 1, "project": "PopupClip", "rules": []}, indent=2),
+                encoding="utf-8",
+            )
+            (sandbox / "popupclip" / "sample.py").write_text(
+                "WAYLAND_ONLY = True\n",
+                encoding="utf-8",
+            )
+
+            # 1) Learning a valid rule succeeds, writes JSON and appends to fixit.sh
+            res_ok = subprocess.run(
+                [
+                    str(sandbox / "scripts" / "fixit.sh"),
+                    "--learn",
+                    "wayland",
+                    "Sample guard must remain present",
+                    "--id",
+                    "sample-guard",
+                    "--type",
+                    "regex_present",
+                    "--path",
+                    "popupclip/sample.py",
+                    "--pattern",
+                    "WAYLAND_ONLY\\s*=\\s*True",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            learned = json.loads((sandbox / "scripts" / "fixit_rules.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(learned["rules"]), 1)
+            self.assertEqual(learned["rules"][0]["id"], "sample-guard")
+            self.assertIn("(wayland/sample-guard)", (sandbox / "scripts" / "fixit.sh").read_text(encoding="utf-8"))
+
+            # 2) Learning a rule that fails right now is rejected without --force
+            res_bad = subprocess.run(
+                [
+                    str(sandbox / "scripts" / "fixit.sh"),
+                    "--learn",
+                    "wayland",
+                    "Must reject unverified rule",
+                    "--id",
+                    "bad-rule",
+                    "--type",
+                    "regex_present",
+                    "--path",
+                    "popupclip/sample.py",
+                    "--pattern",
+                    "NON_EXISTENT_TOKEN_XYZ",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_bad.returncode, 0)
+            learned_after = json.loads((sandbox / "scripts" / "fixit_rules.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(learned_after["rules"]), 1)
 
 
 if __name__ == "__main__":

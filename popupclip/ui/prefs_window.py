@@ -382,15 +382,15 @@ class PreferencesWindow(Gtk.Window):
     def _build_general_tab(self) -> Gtk.Widget:
         scroll, page = self._make_scrolled_page()
 
-        # Contextual warning banner — visible ONLY when GNOME accessibility is OFF
+        # Contextual warning banner — visible ONLY when desktop accessibility (AT-SPI2) is OFF
         a11y_banner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         a11y_banner.get_style_context().add_class("popupclip-prefs-banner")
         a11y_banner.set_no_show_all(True)
 
         a11y_msg = Gtk.Label(
             label=tr(
-                "Activa la accesibilidad de GNOME para detectar texto seleccionado en Chrome y Firefox.",
-                "Enable GNOME accessibility to detect selected text in Chrome and Firefox.",
+                "Activa la accesibilidad del escritorio (AT-SPI2) para detectar texto seleccionado en Chrome y Firefox.",
+                "Enable desktop accessibility (AT-SPI2) to detect selected text in Chrome and Firefox.",
             )
         )
         a11y_msg.set_xalign(0)
@@ -414,8 +414,8 @@ class PreferencesWindow(Gtk.Window):
             else:
                 a11y_msg.set_text(
                     tr(
-                        "No se pudo activar automáticamente. Actívala en Configuración de GNOME → Accesibilidad.",
-                        "Could not enable automatically. Turn it on in GNOME Settings → Accessibility.",
+                        "No se pudo activar automáticamente. Actívala en la configuración de Accesibilidad de tu escritorio.",
+                        "Could not enable automatically. Turn it on in your desktop Accessibility settings.",
                     )
                 )
 
@@ -555,8 +555,8 @@ class PreferencesWindow(Gtk.Window):
 
         tip = Gtk.Label(
             label=tr(
-                "Atajo manual opcional en GNOME: ejecuta tu AppImage de PopupClip con «--summon».",
-                "Optional GNOME shortcut: run your PopupClip AppImage with «--summon».",
+                "Atajo manual opcional en tu escritorio: ejecuta tu AppImage de PopupClip con «--summon».",
+                "Optional desktop shortcut: run your PopupClip AppImage with «--summon».",
             )
         )
         tip.set_line_wrap(True)

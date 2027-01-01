@@ -9,6 +9,8 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, Gtk
 
+from ..platform import get_compositor_monitor_workarea
+
 POPUPCLIP_CSS = b"""
 .popupclip-window {
     background-color: transparent;
@@ -380,30 +382,38 @@ def clamp_to_monitor(
     offset_above: int = 14,
     offset_below: int = 18,
 ) -> tuple[int, int]:
-    display = Gdk.Display.get_default()
-    if display is None:
-        return max(margin, anchor_x - width // 2), max(margin, anchor_y - height - offset_above)
+    comp_wa = get_compositor_monitor_workarea(anchor_x, anchor_y)
+    if comp_wa is not None:
+        gx, gy, gw, gh = comp_wa
+    else:
+        display = Gdk.Display.get_default()
+        if display is None:
+            return max(margin, anchor_x - width // 2), max(margin, anchor_y - height - offset_above)
 
-    monitor = display.get_monitor_at_point(anchor_x, anchor_y)
-    if monitor is None:
-        monitor = display.get_primary_monitor() or display.get_monitor(0)
-    geo = monitor.get_workarea() if monitor is not None else Gdk.Rectangle()
-    if geo.width <= 0 or geo.height <= 0:
-        geo = monitor.get_geometry() if monitor is not None else Gdk.Rectangle()
-    if geo.width <= 0 or geo.height <= 0:
-        geo.x, geo.y, geo.width, geo.height = 0, 0, 1920, 1080
+        monitor = display.get_monitor_at_point(anchor_x, anchor_y)
+        if monitor is None:
+            monitor = display.get_primary_monitor() or (
+                display.get_monitor(0) if display.get_n_monitors() > 0 else None
+            )
+        geo = monitor.get_workarea() if monitor is not None else Gdk.Rectangle()
+        if geo.width <= 0 or geo.height <= 0:
+            geo = monitor.get_geometry() if monitor is not None else Gdk.Rectangle()
+        if geo.width <= 0 or geo.height <= 0:
+            gx, gy, gw, gh = 0, 0, 1920, 1080
+        else:
+            gx, gy, gw, gh = int(geo.x), int(geo.y), int(geo.width), int(geo.height)
 
     x = anchor_x - width // 2
-    x = max(geo.x + margin, min(x, geo.x + geo.width - width - margin))
+    x = max(gx + margin, min(x, gx + gw - width - margin))
 
     bottom_ref = anchor_bottom_y if anchor_bottom_y is not None else anchor_y
     above_y = anchor_y - height - offset_above
     below_y = bottom_ref + offset_below
 
     if prefer_above:
-        y = above_y if above_y >= geo.y + margin else below_y
+        y = above_y if above_y >= gy + margin else below_y
     else:
-        y = below_y if (below_y + height) <= (geo.y + geo.height - margin) else above_y
+        y = below_y if (below_y + height) <= (gy + gh - margin) else above_y
 
-    y = max(geo.y + margin, min(y, geo.y + geo.height - height - margin))
+    y = max(gy + margin, min(y, gy + gh - height - margin))
     return int(x), int(y)

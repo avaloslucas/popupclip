@@ -15,6 +15,7 @@ from gi.repository import Gdk, GLib, Gtk, Pango
 
 from ..config import ConfigManager
 from ..i18n import tr
+from ..platform import create_floating_window, position_floating_window
 from ..positioning import is_point_inside_rects
 from ..translator import (
     COMMON_LANGUAGES,
@@ -51,6 +52,8 @@ class TranslatePopover:
         self._last_result: TranslationResult | None = None
         self._anchor_x = 0
         self._anchor_y = 0
+        self._pos_x = 0
+        self._pos_y = 0
         self._shown_at = 0.0
         self._focus_out_timer_id = 0
         self._copy_watchdog_id = 0
@@ -59,15 +62,11 @@ class TranslatePopover:
         self._toggling_lang_btn = False
         self._last_lang_menu_saved: str | None = None
 
-        self._win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
-        self._win.set_title(tr("PopupClip Traducción", "PopupClip Translation"))
-        self._win.set_decorated(False)
-        self._win.set_skip_taskbar_hint(True)
-        self._win.set_skip_pager_hint(True)
-        self._win.set_keep_above(True)
-        self._win.set_type_hint(Gdk.WindowTypeHint.DIALOG)
-        self._win.set_resizable(False)
-        self._win.stick()
+        self._win = create_floating_window(
+            focusable=True,
+            namespace="popupclip-translate",
+            title=tr("PopupClip Traducción", "PopupClip Translation"),
+        )
         make_transparent_window(self._win)
 
         self._container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -210,10 +209,19 @@ class TranslatePopover:
             and not self._win.has_toplevel_focus()
         )
 
+    @property
+    def can_dismiss_on_focus_loss(self) -> bool:
+        return (
+            self._win.get_visible()
+            and not self._pin_btn.get_active()
+            and not self._copying
+            and not self._lang_scroll.get_visible()
+        )
+
     def contains_point(self, mx: int, my: int) -> bool:
         if not self._win.get_visible():
             return False
-        px, py = self._win.get_position()
+        px, py = self._pos_x, self._pos_y
         alloc = self._win.get_allocation()
         rects = [(px, py, max(1, alloc.width), max(1, alloc.height))]
         if is_point_inside_rects(mx, my, rects, padding=14):
@@ -291,8 +299,7 @@ class TranslatePopover:
         else:
             self._lang_scroll.hide()
         if resize and self.visible:
-            pos_x, pos_y = self._compute_position_and_resize()
-            self._win.move(pos_x, pos_y)
+            self._reposition()
 
     def _on_lang_btn_toggled(self, btn: Gtk.ToggleButton) -> None:
         if self._toggling_lang_btn:
@@ -307,8 +314,7 @@ class TranslatePopover:
             self._set_loading_widgets(target_code=saved_code)
             self._on_target_lang_changed(self._source_text, saved_code)
         if self.visible:
-            pos_x, pos_y = self._compute_position_and_resize()
-            self._win.move(pos_x, pos_y)
+            self._reposition()
 
     def show_loading(self, source_text: str, x: int, y: int, *, event_time: int = 0) -> None:
         self._source_text = source_text
@@ -342,8 +348,7 @@ class TranslatePopover:
         self._prefs_btn.set_label(tr("Ajustes", "Settings"))
         self._web_btn.set_label(tr("Abrir web", "Open web"))
         if self.visible:
-            pos_x, pos_y = self._compute_position_and_resize()
-            self._win.move(pos_x, pos_y)
+            self._reposition()
 
     def _set_loading_widgets(self, *, target_code: str | None = None) -> None:
         self._last_result = None
@@ -385,8 +390,7 @@ class TranslatePopover:
         self._prefs_btn.set_visible(False)
         if has_text:
             self._copy_btn.grab_focus()
-        pos_x, pos_y = self._compute_position_and_resize()
-        self._win.move(pos_x, pos_y)
+        self._reposition()
 
     def show_error(self, message: str) -> None:
         if self._destroyed or not self.visible:
@@ -407,8 +411,7 @@ class TranslatePopover:
         self._prefs_btn.set_visible(
             any(k in message.lower() for k in ("api", "clave", "key", "429", "ajustes", "settings"))
         )
-        pos_x, pos_y = self._compute_position_and_resize()
-        self._win.move(pos_x, pos_y)
+        self._reposition()
 
     def _present(self, *, event_time: int = 0) -> None:
         self._cancel_timers()
@@ -416,20 +419,29 @@ class TranslatePopover:
         self._container.show_all()
         self._retry_btn.set_visible(False)
         self._prefs_btn.set_visible(False)
-        pos_x, pos_y = self._compute_position_and_resize()
-        self._win.move(pos_x, pos_y)
-        self._win.show()
-        self._win.move(pos_x, pos_y)
-        ts = event_time if event_time else Gtk.get_current_event_time()
-        self._win.present_with_time(ts if ts else Gdk.CURRENT_TIME)
+        self._reposition(event_time=event_time, present=True)
 
-    def _compute_position_and_resize(self) -> tuple[int, int]:
+    def _compute_size_and_position(self) -> tuple[int, int, int, int]:
         _min_req, nat_req = self._container.get_preferred_size()
         width = max(368, nat_req.width + 8)
         _min_h, nat_h = self._container.get_preferred_height_for_width(width)
         height = max(125, nat_h + 8)
-        self._win.resize(width, height)
-        return clamp_to_monitor(self._anchor_x, self._anchor_y, width, height, prefer_above=False)
+        pos_x, pos_y = clamp_to_monitor(self._anchor_x, self._anchor_y, width, height, prefer_above=False)
+        return pos_x, pos_y, width, height
+
+    def _reposition(self, *, event_time: int = 0, present: bool = False) -> None:
+        pos_x, pos_y, width, height = self._compute_size_and_position()
+        self._pos_x, self._pos_y = pos_x, pos_y
+        position_floating_window(
+            self._win,
+            pos_x,
+            pos_y,
+            width,
+            height,
+            focusable=present,
+            show_all=False,
+            event_time=event_time,
+        )
 
     def _on_focus_out(self, _w, _event) -> bool:
         if self._pin_btn.get_active() or self._copying:

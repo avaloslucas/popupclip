@@ -1,14 +1,12 @@
-"""Calibrated Wayland + XWayland + Fractional-Scaling coordinate engine for PopupClip.
+"""Calibrated 100% Wayland + Fractional-Scaling coordinate engine for PopupClip.
 
-Solves four root causes of misplaced/climbing floating bars on GNOME Wayland:
+Solves coordinate-space mismatches on HiDPI & fractional-scaled Wayland sessions:
 1. Scans inward past embedded U+FFFC characters in Chrome/Firefox/LibreOffice rich text
    to get tight character-level extents (`get_character_extents`), falling back to
    hypertext child extents, `get_range_extents()`, and `Component.get_extents()`.
-2. Detects and corrects coordinate-space scale mismatches when GNOME fractional scaling
-   (`scale-monitor-framebuffer`) and `xwayland-native-scaling` or HiDPI 2x physical AT-SPI
-   coordinates are active — even for selections in the top-left quadrant!
-3. Detects stale/frozen XWayland `XQueryPointer` coordinates inside PopupClip's own
-   recently shown window rects, eliminating the "cada vez más arriba" climbing loop.
+2. Detects and corrects coordinate-space scale mismatches when HiDPI 2x physical AT-SPI
+   coordinates or fractional scaling differ from logical GDK Wayland coordinates.
+3. Validates pointer/window containment rects cleanly in logical screen space.
 """
 
 from __future__ import annotations
@@ -16,9 +14,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from .platform import get_compositor_monitor_workarea
+
 _ATSPIRef = None
 _GDKRef = None
-_GIORef = None
 
 
 def _get_atspi():
@@ -45,27 +44,23 @@ def _get_gdk():
     return _GDKRef
 
 
-def _get_gio():
-    global _GIORef
-    if _GIORef is None:
-        import gi
-
-        gi.require_version("Gio", "2.0")
-        from gi.repository import Gio, GLib
-
-        _GIORef = (Gio, GLib)
-    return _GIORef
-
-
 def primary_monitor_anchor(y_offset: int = 110, fallback: tuple[int, int] = (640, 120)) -> tuple[int, int]:
     """Returns a predictable centered anchor near the top of the primary monitor workarea."""
     try:
         Gdk = _get_gdk()
         display = Gdk.Display.get_default()
         if display is not None:
-            mon = display.get_primary_monitor() or display.get_monitor(0)
+            mon = display.get_primary_monitor() or (
+                display.get_monitor(0) if display.get_n_monitors() > 0 else None
+            )
             if mon is not None:
                 geo = mon.get_workarea()
+                if geo.width <= 0 or geo.height <= 0:
+                    geo = mon.get_geometry()
+                comp_wa = get_compositor_monitor_workarea(int(geo.x + 1), int(geo.y + 1))
+                if comp_wa is not None:
+                    wx, wy, ww, _wh = comp_wa
+                    return int(wx + ww // 2), int(wy + y_offset)
                 if geo.width > 0 and geo.height > 0:
                     return int(geo.x + geo.width // 2), int(geo.y + y_offset)
     except Exception:
@@ -122,12 +117,12 @@ def compute_coordinate_scale(
     frame_h: int = 0,
     monitor_scale_factor: int = 1,
 ) -> tuple[float, float]:
-    """Computes (scale_x, scale_y) to map AT-SPI coordinates into GDK XWayland move() space."""
+    """Computes (scale_x, scale_y) to map AT-SPI coordinates into GDK Wayland logical space."""
     if gdk_total_w <= 0 or gdk_total_h <= 0:
         return 1.0, 1.0
 
     # Case 1: App reports higher-DPI physical coordinates (e.g. Chrome 2x physical pixels
-    # while GDK X11 operates in 1x logical pixels) — check frame size EVEN for top-left selections!
+    # while GDK Wayland operates in logical pixels) — check frame size EVEN for top-left selections!
     if frame_w > gdk_total_w * 1.08 and frame_h > 0:
         if monitor_scale_factor > 1 and abs((frame_w / float(monitor_scale_factor)) - gdk_total_w) < gdk_total_w * 0.15:
             inv = 1.0 / float(monitor_scale_factor)
@@ -146,8 +141,8 @@ def compute_coordinate_scale(
             ry = (gdk_total_h / float(shell_logical_h)) if (shell_logical_h and shell_logical_h > 0) else rx
             return rx, ry
 
-    # Case 2: GNOME `xwayland-native-scaling` + `scale-monitor-framebuffer`!
-    # GDK X11 sees e.g. 1920x1080 while Wayland logical screen (Shell Introspect) is e.g. 1536x864 (125%).
+    # Case 2: Fractional scaling mismatch between GDK monitor space and compositor logical space
+    # (e.g. 1920x1080 physical vs 1536x864 logical at 125%).
     if shell_logical_w and shell_logical_h and shell_logical_w > 0 and shell_logical_h > 0:
         ratio_x = gdk_total_w / float(shell_logical_w)
         ratio_y = gdk_total_h / float(shell_logical_h)
@@ -162,32 +157,6 @@ def compute_coordinate_scale(
                 return ratio_x, ratio_y
 
     return 1.0, 1.0
-
-
-def query_gnome_shell_screen_size() -> tuple[int, int] | None:
-    """Reads GNOME Shell's logical ScreenSize via org.gnome.Shell.Introspect D-Bus property."""
-    try:
-        Gio, GLib = _get_gio()
-        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-        res = bus.call_sync(
-            "org.gnome.Shell",
-            "/org/gnome/Shell/Introspect",
-            "org.freedesktop.DBus.Properties",
-            "Get",
-            GLib.Variant("(ss)", ("org.gnome.Shell.Introspect", "ScreenSize")),
-            None,
-            Gio.DBusCallFlags.NONE,
-            250,
-            None,
-        )
-        unpacked = res.unpack()
-        if unpacked and isinstance(unpacked[0], tuple) and len(unpacked[0]) == 2:
-            w, h = int(unpacked[0][0]), int(unpacked[0][1])
-            if w > 0 and h > 0:
-                return w, h
-    except Exception:
-        pass
-    return None
 
 
 def get_gdk_screen_metrics() -> tuple[int, int, int]:

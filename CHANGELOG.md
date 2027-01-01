@@ -2,6 +2,37 @@
 
 Todos los cambios relevantes de **PopupClip** (autor: Avalos Lucas Seraín `<avaloslucas@gmail.com>`) se versionan siguiendo Semantic Versioning (`MAJOR.MINOR.PATCH`).
 
+## [2.0.0] — 2027-01-01
+### Cambiado (Breaking — 100% Wayland nativo)
+- **Migración completa a Wayland nativo (`platform.py`, `clipboard.py`, `selection_monitor.py`, `main.py`, `tray.py`, `floating_bar.py`, `translate_popover.py`, `send_to_popover.py`, `positioning.py`)**:
+  - Fuerza `GDK_BACKEND=wayland` y precarga `libgtk-layer-shell.so.0` antes de inicializar GTK; valida presencia de `WAYLAND_DISPLAY` al iniciar con mensaje bilingüe claro.
+  - Eliminados por completo todos los caminos y hacks legados de X11/XWayland: ventana fantasma 1×1 `_focus_helper` de `ClipboardManager`, `Gtk.StatusIcon` en `tray.py`, sondeo de botones del puntero root de GDK/X11 (`BUTTON_POLL_MS` / `_poll_button_release`), `WindowType.POPUP`, `x11_type_hint`, `is_wayland_display`, `has_x11` y `POPUPCLIP_BACKEND=x11`.
+  - Overlays, toasts y popovers 100% vía `GtkLayerShell` (`Layer.OVERLAY`, `KeyboardMode.NONE` / `ON_DEMAND`), portapapeles vía `wl-copy`/`wl-paste` (`data-control`) con respaldo nativo GTK3 Wayland, bandeja vía `StatusNotifierItem` (`AyatanaAppIndicator3` / `AppIndicator3`) e IPC nativo para Hyprland, Sway, Niri y GNOME.
+### Añadido
+- **Sistema autoaprendible `fixit` (`scripts/fixit.sh`, `scripts/fixit_rules.json`, `.agents/skills/fixit/SKILL.md`, `AGENTS.md`)**:
+  - Auditoría integral de 5 pilares (`--quick`, `--full`, `--repair`, `--auto`) que verifica SAST/invariantes 100% Wayland, dependencias Wayland/GI, pruebas unitarias + AppImage + sesión Wayland/Hyprland en vivo, hardening de permisos/socket DAST y la base persistente de reglas aprendidas (`scripts/fixit_rules.json`).
+  - Comando `--learn` para que cualquier agente o desarrollador convierta cada bug corregido en una regla de regresión verificable automáticamente en futuras ejecuciones (soportando `regex_present`, `regex_absent`, `file_exists`, `file_absent` y `unittest_case`).
+
+## [1.2.1] — 2026-12-31
+### Corregido
+- **Cierre inmediato al quitar selección o perder foco en Wayland / Hyprland (`platform.py`, `selection_monitor.py`, `main.py`, `translate_popover.py`, `send_to_popover.py`)**:
+  - **Vaciado de `PRIMARY` en Wayland**: `wl-paste --primary --watch` solo notifica selecciones nuevas y no vaciados; ahora `_poll_active_selection()` comprueba de forma asíncrona `has_wl_primary_selection()` (`wl-paste --primary --list-types`, ~1–2 ms) únicamente mientras la barra está visible y cierra al instante al desseleccionar.
+  - **Seguimiento por ID único de ventana activa (`address` en Hyprland, `id` en Sway)**: detecta cambios de foco incluso entre dos ventanas de la misma aplicación (p. ej. dos terminales `foot` lado a lado) o al enfocar el escritorio/panel.
+  - **Eventos completos en `HyprlandEventWatcher`**: escucha `activewindowv2>>`, `focusedmon>>`, `closewindow>>` y `openlayer>>` (excluyendo `popupclip-*`) además de `activewindow>>` y `workspace>>`, cerrando también popovers no fijados al cambiar de ventana/escritorio.
+  - **Respaldo inteligente para terminales sin AT-SPI que retienen `PRIMARY`**: si no existe un nodo AT-SPI activo y no hay popover abierto, la barra se cierra automáticamente al alejar el cursor de la selección/barra, al salir tras pasar el puntero por encima o tras inactividad sin hover (sin afectar apps con AT-SPI como Chrome/Firefox/LibreOffice).
+
+## [1.2.0] — 2026-12-31
+### Añadido
+- **Soporte universal de escritorios GNU/Linux — Wayland nativo, XWayland y X11 (`popupclip/platform.py`)**:
+  - Nueva capa de plataforma que detecta automáticamente el compositor y elige el backend óptimo antes de iniciar GTK (`POPUPCLIP_BACKEND=wayland|x11` opcional para forzar manualmente):
+    - **Hyprland, Sway, Niri, COSMIC, KDE Plasma y compositores wlroots**: ejecuta en **Wayland nativo** con **`GtkLayerShell` (`wlr-layer-shell`, capa `OVERLAY`)** sin requerir `windowrules`, con HiDPI nativo nítido, posicionamiento exacto `(x, y)` por monitor, barra flotante y toasts sin robo de foco (`KeyboardMode.NONE`) y popovers de Traducción/Enviar enfocables (`KeyboardMode.ON_DEMAND`).
+    - **GNOME Wayland (Mutter)**: conserva automáticamente el modo XWayland probado y `org.gnome.Shell.Introspect`.
+    - **X11 (XFCE, Cinnamon, MATE, LXQt, i3, Openbox, etc.)**: ejecuta en X11 nativo con `win.move()` y `Gtk.Clipboard`.
+  - **Vigilancia de portapapeles Wayland `data-control` (`WaylandClipboardWatcher`)**: usa `wl-paste --primary --watch` y `wl-paste --watch` para detectar selecciones y `Ctrl+C` sin foco en apps Wayland y XWayland (incluyendo terminales sin AT-SPI como `foot`, `kitty`, `alacritty`).
+  - **IPC nativo de compositores**: lectura directa por socket UNIX (sin subprocesos) de `cursorpos`, `j/monitors` (incluyendo áreas `reserved` de paneles/barras), `j/activewindow` y flujo de eventos `.socket2.sock` en **Hyprland** (cierre inmediato al cambiar ventana o escritorio y exclusión de apps por clase), más IPC binario `i3-ipc` en **Sway/i3** y `niri msg` en **Niri**.
+  - **Accesibilidad Freedesktop universal**: consulta y activa `org.a11y.Status.IsEnabled` vía D-Bus (`org.a11y.Bus`) antes de recurrir a `gsettings` de GNOME.
+  - **Systray resiliente (`tray.py`)**: soporta `AyatanaAppIndicator3`, respaldo `AppIndicator3`, `Gtk.StatusIcon` en X11 y arranque seguro sin bandeja si el entorno no dispone de indicador.
+
 ## [1.1.7] — 2026-12-27
 ### Corregido
 - **Lista de idiomas con scroll completo en `TranslatePopover` (`translate_popover.py`, `styles.py`)**:

@@ -2,8 +2,8 @@
 <component type="desktop-application">
   <id>dev.popupclip.PopupClip</id>
   <name>PopupClip</name>
-  <summary>Floating instant-action bar on text selection for GNOME</summary>
-  <summary xml:lang="es">Barra flotante de acciones instantáneas al seleccionar texto en GNOME</summary>
+  <summary>100% Native Wayland floating instant-action bar on text selection for GNU/Linux</summary>
+  <summary xml:lang="es">Barra flotante 100% Wayland nativo de acciones instantáneas al seleccionar texto para GNU/Linux</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>
   <url type="homepage">https://github.com/avaloslucas/popupclip</url>
@@ -14,20 +14,39 @@
   <update_contact>avaloslucas@gmail.com</update_contact>
   <description>
     <p>
-      PopupClip is a lightweight standalone application integrated with the GNOME systray
-      and clipboard (Wayland and XWayland compatible). Selecting text anywhere displays a
-      floating action bar for web search, plain-text copy, live translation, opening links,
-      and sequential send-to across desktop apps.
+      PopupClip is a lightweight 100% native Wayland standalone application integrated
+      with GtkLayerShell, the system tray (StatusNotifierItem), and Wayland clipboard
+      data-control across Hyprland, Sway, Niri, COSMIC, KDE Plasma, GNOME, and wlroots
+      compositors. Selecting text anywhere displays a crisp floating action bar for web
+      search, plain-text copy, live translation, opening links, and sequential send-to
+      across desktop apps.
     </p>
     <p xml:lang="es">
-      PopupClip es una aplicación ligera integrada al systray y al portapapeles de GNOME
-      (compatible con Wayland y XWayland). Al seleccionar cualquier texto en pantalla aparece
-      una mini barra flotante con acciones instantáneas: buscar en la web, copiar sin formato,
-      traducir en vivo, abrir enlaces y enviar texto secuencialmente a otras aplicaciones.
+      PopupClip es una aplicación ligera 100% Wayland nativo integrada con GtkLayerShell,
+      el systray (StatusNotifierItem) y el portapapeles Wayland data-control en Hyprland,
+      Sway, Niri, COSMIC, KDE Plasma, GNOME y compositores wlroots. Al seleccionar cualquier
+      texto en pantalla aparece una mini barra flotante con acciones instantáneas: buscar
+      en la web, copiar sin formato, traducir en vivo, abrir enlaces y enviar texto
+      secuencialmente a otras aplicaciones.
     </p>
   </description>
   <launchable type="desktop-id">popupclip.desktop</launchable>
   <releases>
+    <release version="2.0.0" date="2027-01-01">
+      <description>
+        <p>Arquitectura 100% Wayland nativo (ruptura SemVer 2.0.0): eliminados por completo los respaldos X11 y XWayland (GDK_BACKEND=wayland forzado, GtkLayerShell nativo, portapapeles Wayland data-control vía wl-copy/wl-paste sin ventanas fantasma, StatusNotifierItem puro con AyatanaAppIndicator3/AppIndicator3 e IPC directo de compositores Wayland), además del nuevo sistema autoaprendible fixit (scripts/fixit.sh + scripts/fixit_rules.json + skill de agente) que registra y previene automáticamente regresiones aprendidas tras cada corrección de bugs.</p>
+      </description>
+    </release>
+    <release version="1.2.1" date="2026-12-31">
+      <description>
+        <p>Cierre inmediato de la barra flotante y popovers en Wayland/Hyprland al quitar la selección o perder foco: vigilancia asíncrona de vaciado de PRIMARY (wl-paste --primary --list-types), seguimiento por ID único de ventana activa (distingue múltiples instancias de la misma app como dos terminales foot), soporte de eventos activewindowv2/focusedmon/openlayer/closewindow en Hyprland, y cierre automático al alejar el cursor en terminales sin AT-SPI.</p>
+      </description>
+    </release>
+    <release version="1.2.0" date="2026-12-31">
+      <description>
+        <p>Soporte multi-escritorio para GNU/Linux (Wayland nativo, XWayland y X11): nueva capa de plataforma con detección automática de compositor, ventanas flotantes nativas mediante GtkLayerShell en Hyprland/Sway/wlroots/Niri/COSMIC/KDE Plasma, vigilancia de selección PRIMARY/CLIPBOARD vía Wayland data-control (wl-paste --watch), IPC de cursor/monitores/ventana activa en Hyprland y Sway, accesibilidad Freedesktop (org.a11y.Status) y respaldo universal de systray, manteniendo intacto el soporte probado para GNOME Wayland y X11.</p>
+      </description>
+    </release>
     <release version="1.1.7" date="2026-12-27">
       <description>
         <p>Lista de selección de idioma en la ventana de Traducción reemplazada por un panel desplegable integrado con scroll (rueda del mouse + barra de desplazamiento siempre visible), evitando que GTK3 recorte los idiomas superiores en traducciones cortas.</p>

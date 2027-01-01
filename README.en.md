@@ -9,37 +9,39 @@
 
   <br/>
   <a href="https://github.com/avaloslucas/popupclip/releases/latest"><img src="https://img.shields.io/github/v/release/avaloslucas/popupclip?style=flat-square&color=6d28d9&label=release" alt="Release" /></a>
-  <img src="https://img.shields.io/badge/GNOME-Wayland_&_X11-4f46e5?style=flat-square" alt="GNOME" />
+  <img src="https://img.shields.io/badge/Linux-100%25_Native_Wayland-4f46e5?style=flat-square" alt="Native Wayland" />
   <img src="https://img.shields.io/badge/UI-Spanish_&_English-334155?style=flat-square" alt="ES/EN" />
 </div>
 
 ---
 
-# PopupClip (v1.1.7)
+# PopupClip (v2.0.0)
 
-**Select any text in GNOME and act on it instantly without switching windows.** A lightweight floating action bar pops up next to your cursor (without stealing focus) so you can translate, search the web or Wikipedia, clean-copy, open links, send snippets to other apps, or collect notes in your *Scratchpad* — **no GNOME extensions needed**.
+**Select any text on Linux Wayland and act on it instantly without switching windows.** A lightweight floating action bar pops up next to your cursor (without stealing focus) so you can translate, search the web or Wikipedia, clean-copy, open links, send snippets to other apps, or collect notes in your *Scratchpad* — **100% native Wayland, zero extensions needed**.
 
-## ✨ What's New in v1.1.7
+## ✨ What's New in v2.0.0
 
-- **Full-scroll language selector inside the Translate popover (`translate_popover.py`, `styles.py`):** replaced `Gtk.Popover` (which GTK3 clipped on short translations) with an inline scrollable dropdown (`Gtk.ScrolledWindow` with always-visible vertical scrollbar and mouse-wheel support) that smoothly expands/repositions inside monitor bounds and collapses back on selection or `Esc`.
-- *(Builds on `v1.1.6`'s persistent target-language selector and `v1.1.5`'s automatic MyMemory fallback for `HTTP 429` + LRU cache).* Full history in [CHANGELOG.md](CHANGELOG.md).
+- **100% Native Wayland Architecture (`platform.py`, `clipboard.py`, `selection_monitor.py`, `main.py`, `tray.py`):** enforces `GDK_BACKEND=wayland` and preloads `libgtk-layer-shell.so.0` before GTK; native `GtkLayerShell` (`Layer.OVERLAY`) floating bar, toasts, and popovers, `wl-copy`/`wl-paste` (`data-control`) clipboard watcher, `StatusNotifierItem` (`AyatanaAppIndicator3`/`AppIndicator3`) tray, and direct compositor IPC for **Hyprland, Sway, Niri, and GNOME** (all legacy X11/XWayland workarounds removed).
+- **Instant dismiss & accurate window focus tracking (`v1.2.1`):** asynchronous `PRIMARY` selection-cleared detection (`wl-paste --primary --list-types`), unique window-ID focus tracking (`address` on Hyprland / `id` on Sway), and smart dismiss fallback for non-AT-SPI terminals (`foot`, `kitty`, `alacritty`).
+- **Self-learning `fixit` audit suite (`scripts/fixit.sh`, `scripts/fixit_rules.json`):** 5-pillar QA/SAST/DAST check (`--quick`, `--full`, `--repair`, `--auto`) with `--learn` to persist regression rules automatically.
+- Full history in [CHANGELOG.md](CHANGELOG.md).
 
 ## Why PopupClip?
 
 - **Instant actions on text selection:** translate inline, search Google/Wikipedia, copy plain text, open links/emails, or save clips to your *Scratchpad*.
-- **Native Wayland & XWayland support without extensions:** integrated system tray icon to pause/resume, summon manually from clipboard, inspect recent history, or exclude an app in 1 click.
+- **100% Native Wayland without extensions:** works across Hyprland, Sway, Niri, COSMIC, KDE Plasma, and GNOME using `GtkLayerShell` + `wl-clipboard` and native system tray integration.
 - **Live bilingual UI:** switch between **English and Spanish** instantly without restarting.
 - **Privacy by default:** password managers (`KeePassXC`, `Bitwarden`, `1Password`) are excluded out of the box, and text is never sent over the network unless you explicitly click *Search* or *Translate*.
 
-## Quick Start (Linux / GNOME)
+## Quick Start (Linux Wayland)
 
-1. Download `PopupClip-1.1.7-x86_64.AppImage` from **[Latest Release (v1.1.7)](https://github.com/avaloslucas/popupclip/releases/latest)**.
+1. Download `PopupClip-2.0.0-x86_64.AppImage` from **[Latest Release (v2.0.0)](https://github.com/avaloslucas/popupclip/releases/latest)**.
 2. Make it executable and run it:
    ```bash
-   chmod +x PopupClip-1.1.7-x86_64.AppImage
-   ./PopupClip-1.1.7-x86_64.AppImage
+   chmod +x PopupClip-2.0.0-x86_64.AppImage
+   ./PopupClip-2.0.0-x86_64.AppImage
    ```
-3. From **Preferences → General** or the **system tray menu**, click **Install to system** to add it to GNOME's menu and autostart via **[appimage-setup](https://github.com/avaloslucas/appimage-setup/blob/main/README.en.md)**.
+3. From **Preferences → General** or the **system tray menu**, click **Install to system** to add it to your desktop launcher and autostart via **[appimage-setup](https://github.com/avaloslucas/appimage-setup/blob/main/README.en.md)**.
 
 <details>
 <summary><b>🛠️ Run & package from source (developers)</b></summary>

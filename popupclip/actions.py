@@ -95,8 +95,8 @@ def get_builtin_actions() -> dict[str, dict[str, Any]]:
             "label": tr("Sin formato", "Plain copy"),
             "icon": "edit-copy-symbolic",
             "tooltip": tr(
-                "Copiar texto plano limpio al portapapeles de GNOME",
-                "Copy clean plain text to the GNOME clipboard",
+                "Copiar texto plano limpio al portapapeles del sistema",
+                "Copy clean plain text to the system clipboard",
             ),
         },
         "translate": {

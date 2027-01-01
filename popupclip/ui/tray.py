@@ -1,4 +1,4 @@
-"""Native GNOME Systray indicator via AyatanaAppIndicator3 (no gnome-extensions needed)."""
+"""100% Wayland Systray indicator via StatusNotifierItem (AyatanaAppIndicator3 / AppIndicator3)."""
 
 from __future__ import annotations
 
@@ -6,10 +6,18 @@ from typing import Callable
 
 import gi
 
-gi.require_version("AyatanaAppIndicator3", "0.1")
 gi.require_version("GLib", "2.0")
 gi.require_version("Gtk", "3.0")
-from gi.repository import AyatanaAppIndicator3, GLib, Gtk
+from gi.repository import GLib, Gtk
+
+_APP_INDICATOR_LIB = None
+for _ns in ("AyatanaAppIndicator3", "AppIndicator3"):
+    try:
+        gi.require_version(_ns, "0.1")
+        _APP_INDICATOR_LIB = getattr(__import__("gi.repository", fromlist=[_ns]), _ns)
+        break
+    except Exception:
+        continue
 
 from ..config import ConfigManager, is_app_excluded
 from ..i18n import get_language, tr
@@ -66,16 +74,24 @@ class TrayIndicator:
         self._last_menu_signature = None
         self._rebuild_idle_id = 0
 
-        self._indicator = AyatanaAppIndicator3.Indicator.new(
-            "popupclip-tray",
-            "edit-paste-symbolic",
-            AyatanaAppIndicator3.IndicatorCategory.APPLICATION_STATUS,
-        )
-        self._indicator.set_title("PopupClip")
-        self._indicator.set_status(AyatanaAppIndicator3.IndicatorStatus.ACTIVE)
-
+        self._indicator = None
         self._menu = Gtk.Menu()
-        self._indicator.set_menu(self._menu)
+
+        if _APP_INDICATOR_LIB is not None:
+            self._indicator = _APP_INDICATOR_LIB.Indicator.new(
+                "popupclip-tray",
+                "edit-paste-symbolic",
+                _APP_INDICATOR_LIB.IndicatorCategory.APPLICATION_STATUS,
+            )
+            self._indicator.set_title("PopupClip")
+            self._indicator.set_status(_APP_INDICATOR_LIB.IndicatorStatus.ACTIVE)
+            self._indicator.set_menu(self._menu)
+        else:
+            print(
+                "[PopupClip] Aviso: no se encontró AyatanaAppIndicator3/AppIndicator3; "
+                "continuando sin ícono de bandeja (usa --prefs o --summon)."
+            )
+
         self._do_rebuild_menu()
 
         self._config.on_change(lambda _k, _v: self.schedule_rebuild())
@@ -140,10 +156,10 @@ class TrayIndicator:
             avail_ver,
         ) = sig
 
-        self._indicator.set_icon_full(
-            "edit-paste-symbolic" if enabled else "action-unavailable-symbolic",
-            tr("PopupClip activo", "PopupClip active") if enabled else tr("PopupClip en pausa", "PopupClip paused"),
-        )
+        icon_name = "edit-paste-symbolic" if enabled else "action-unavailable-symbolic"
+        icon_desc = tr("PopupClip activo", "PopupClip active") if enabled else tr("PopupClip en pausa", "PopupClip paused")
+        if self._indicator is not None:
+            self._indicator.set_icon_full(icon_name, icon_desc)
 
         # Master enable toggle
         active_item = Gtk.CheckMenuItem(label=tr("PopupClip activo", "PopupClip active"))
@@ -336,10 +352,11 @@ class TrayIndicator:
         if self._rebuild_idle_id:
             GLib.source_remove(self._rebuild_idle_id)
             self._rebuild_idle_id = 0
-        try:
-            self._indicator.set_status(AyatanaAppIndicator3.IndicatorStatus.PASSIVE)
-        except Exception:
-            pass
+        if self._indicator is not None and _APP_INDICATOR_LIB is not None:
+            try:
+                self._indicator.set_status(_APP_INDICATOR_LIB.IndicatorStatus.PASSIVE)
+            except Exception:
+                pass
         try:
             self._menu.destroy()
         except Exception:

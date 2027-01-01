@@ -14,24 +14,15 @@ from gi.repository import Gdk, GLib, Gtk, Pango
 
 from ..config import ConfigManager
 from ..i18n import tr
+from ..platform import create_floating_window, position_floating_window
 from ..positioning import primary_monitor_anchor
 from ..text_analyzer import ExtractedTargets
 from .styles import clamp_to_monitor, make_transparent_window
 
 
 def _raise_and_position_popup(win: Gtk.Window, x: int, y: int, width: int, height: int) -> None:
-    """Positions and raises an XWayland POPUP window reliably on Mutter 50.1."""
-    win.resize(width, height)
-    win.move(x, y)
-    win.show_all()
-    win.move(x, y)
-    gdk_win = win.get_window()
-    if gdk_win is not None:
-        gdk_win.move_resize(x, y, width, height)
-        gdk_win.raise_()
-    display = Gdk.Display.get_default()
-    if display is not None:
-        display.flush()
+    """Positions and shows a non-focus-stealing Wayland LayerShell overlay."""
+    position_floating_window(win, x, y, width, height, focusable=False, show_all=True)
 
 
 class FloatingBar:
@@ -57,16 +48,11 @@ class FloatingBar:
         self._anchor_x = 0
         self._anchor_y = 0
 
-        # Override-redirect POPUP with explicit POPUP_MENU type hint for Mutter 50.1 stacking
-        self._win = Gtk.Window(type=Gtk.WindowType.POPUP)
-        self._win.set_type_hint(Gdk.WindowTypeHint.POPUP_MENU)
-        self._win.set_decorated(False)
-        self._win.set_skip_taskbar_hint(True)
-        self._win.set_skip_pager_hint(True)
-        self._win.set_keep_above(True)
-        self._win.set_accept_focus(False)
-        self._win.set_resizable(False)
-        self._win.stick()
+        # Non-focus-stealing Wayland GtkLayerShell overlay
+        self._win = create_floating_window(
+            focusable=False,
+            namespace="popupclip-bar",
+        )
         make_transparent_window(self._win)
 
         self._box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
@@ -83,15 +69,10 @@ class FloatingBar:
         self._win.connect("button-press-event", self._on_button_press)
 
         # Toast feedback window
-        self._toast_win = Gtk.Window(type=Gtk.WindowType.POPUP)
-        self._toast_win.set_type_hint(Gdk.WindowTypeHint.NOTIFICATION)
-        self._toast_win.set_decorated(False)
-        self._toast_win.set_skip_taskbar_hint(True)
-        self._toast_win.set_skip_pager_hint(True)
-        self._toast_win.set_keep_above(True)
-        self._toast_win.set_accept_focus(False)
-        self._toast_win.set_resizable(False)
-        self._toast_win.stick()
+        self._toast_win = create_floating_window(
+            focusable=False,
+            namespace="popupclip-toast",
+        )
         make_transparent_window(self._toast_win)
 
         self._toast_label = Gtk.Label()
@@ -116,9 +97,8 @@ class FloatingBar:
     def _on_leave(self, _w, event) -> bool:
         if event.detail == Gdk.NotifyType.INFERIOR:
             return False
-        # Do NOT query XWayland pointer.get_position() here: when moving back onto a
-        # native Wayland window (Chrome/Firefox/etc.), XWayland freezes pointer coords
-        # inside FloatingBar forever, which previously prevented _hovered from clearing!
+        # Rely directly on Wayland enter/leave crossing events without polling
+        # pointer coordinates so _hovered always clears cleanly when leaving the bar.
         if event.mode == Gdk.CrossingMode.GRAB:
             return False
         self._hovered = False
@@ -217,16 +197,19 @@ class FloatingBar:
         self._schedule_auto_hide()
 
     def _handle_click(self, action_id: str) -> None:
-        pos_x, pos_y = self._win.get_position()
-        alloc = self._win.get_allocation()
+        if self._last_rect is not None:
+            pos_x, pos_y, width, height = self._last_rect
+        else:
+            alloc = self._win.get_allocation()
+            pos_x, pos_y, width, height = self._anchor_x, self._anchor_y, alloc.width, alloc.height
         event_time = Gtk.get_current_event_time()
         self._on_action(
             action_id,
             {
                 "text": self._current_text,
                 "targets": self._current_targets,
-                "anchor_x": pos_x + alloc.width // 2,
-                "anchor_y": pos_y + alloc.height,
+                "anchor_x": pos_x + width // 2,
+                "anchor_y": pos_y + height,
                 "bar_y": pos_y,
                 "event_time": event_time,
             },

@@ -16,6 +16,7 @@ from gi.repository import Gdk, GLib, Gtk, Pango
 from ..actions import SendTarget, match_send_targets
 from ..config import ConfigManager
 from ..i18n import get_language, tr
+from ..platform import create_floating_window, position_floating_window
 from ..positioning import is_point_inside_rects
 from ..text_analyzer import extract_targets, truncate_preview
 from .styles import clamp_to_monitor, make_transparent_window
@@ -79,6 +80,8 @@ class SendToPopover:
         self._filtered: list[SendTarget] = []
         self._anchor_x = 0
         self._anchor_y = 0
+        self._pos_x = 0
+        self._pos_y = 0
         self._shown_at = 0.0
         self._focus_out_timer_id = 0
         self._activate_watchdog_id = 0
@@ -87,15 +90,11 @@ class SendToPopover:
         self._destroyed = False
         self._last_query: str | None = None
 
-        self._win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
-        self._win.set_title(tr("PopupClip — Enviar a otra app", "PopupClip — Send to another app"))
-        self._win.set_decorated(False)
-        self._win.set_skip_taskbar_hint(True)
-        self._win.set_skip_pager_hint(True)
-        self._win.set_keep_above(True)
-        self._win.set_type_hint(Gdk.WindowTypeHint.DIALOG)
-        self._win.set_resizable(False)
-        self._win.stick()
+        self._win = create_floating_window(
+            focusable=True,
+            namespace="popupclip-sendto",
+            title=tr("PopupClip — Enviar a otra app", "PopupClip — Send to another app"),
+        )
         make_transparent_window(self._win)
 
         self._container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
@@ -185,10 +184,14 @@ class SendToPopover:
             and not self._win.has_toplevel_focus()
         )
 
+    @property
+    def can_dismiss_on_focus_loss(self) -> bool:
+        return self._win.get_visible() and not self._activating
+
     def contains_point(self, mx: int, my: int) -> bool:
         if not self._win.get_visible():
             return False
-        px, py = self._win.get_position()
+        px, py = self._pos_x, self._pos_y
         alloc = self._win.get_allocation()
         rects = [(px, py, max(1, alloc.width), max(1, alloc.height))]
         if is_point_inside_rects(mx, my, rects, padding=14):
@@ -286,14 +289,8 @@ class SendToPopover:
 
         self._container.show_all()
         self._open_notes_btn.set_visible(notes_count > 0)
-        pos_x, pos_y = self._compute_position_and_resize()
         self._shown_at = time.monotonic()
-        self._win.move(pos_x, pos_y)
-        self._win.show()
-        self._win.move(pos_x, pos_y)
-
-        ts = event_time if event_time else Gtk.get_current_event_time()
-        self._win.present_with_time(ts if ts else Gdk.CURRENT_TIME)
+        self._reposition(event_time=event_time, present=True)
         self._entry.grab_focus()
 
     def _refresh_list(self, query: str, *, reposition: bool = True) -> None:
@@ -321,8 +318,7 @@ class SendToPopover:
             self._listbox.add(empty_row)
             self._listbox.show_all()
             if reposition and self.visible:
-                pos_x, pos_y = self._compute_position_and_resize()
-                self._win.move(pos_x, pos_y)
+                self._reposition()
             return
 
         mode = self._current_mode()
@@ -373,15 +369,28 @@ class SendToPopover:
             self._scroll_to_row(first)
 
         if reposition and self.visible:
-            pos_x, pos_y = self._compute_position_and_resize()
-            self._win.move(pos_x, pos_y)
+            self._reposition()
 
-    def _compute_position_and_resize(self) -> tuple[int, int]:
+    def _compute_size_and_position(self) -> tuple[int, int, int, int]:
         _min_req, nat_req = self._container.get_preferred_size()
         width = max(388, nat_req.width + 8)
         height = max(170, nat_req.height + 8)
-        self._win.resize(width, height)
-        return clamp_to_monitor(self._anchor_x, self._anchor_y, width, height, prefer_above=False)
+        pos_x, pos_y = clamp_to_monitor(self._anchor_x, self._anchor_y, width, height, prefer_above=False)
+        return pos_x, pos_y, width, height
+
+    def _reposition(self, *, event_time: int = 0, present: bool = False) -> None:
+        pos_x, pos_y, width, height = self._compute_size_and_position()
+        self._pos_x, self._pos_y = pos_x, pos_y
+        position_floating_window(
+            self._win,
+            pos_x,
+            pos_y,
+            width,
+            height,
+            focusable=present,
+            show_all=False,
+            event_time=event_time,
+        )
 
     def _scroll_to_row(self, row: Gtk.ListBoxRow) -> None:
         vadj = self._scroll.get_vadjustment()

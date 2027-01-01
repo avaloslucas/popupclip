@@ -1,18 +1,23 @@
-"""Dual selection monitor for GNOME Wayland + XWayland (NO gnome-extensions required).
+"""100% Native Wayland selection monitor for PopupClip (NO gnome-extensions, NO X11/XWayland).
 
 Combines:
 1. AT-SPI2 (`object:text-selection-changed`): detects text selection globally across
-   Wayland & XWayland apps (Chrome, Firefox, GTK, Electron, LibreOffice, VS Code, etc.)
-   with generous startup timeouts, self-PID filtering, stale-node clear protection,
-   `\uFFFC` rich-text timeout fallback, and validated screen coordinates.
-2. GTK/XWayland `SELECTION_PRIMARY` & `SELECTION_CLIPBOARD` `owner-change`: catches
-   XWayland selections and optional `Ctrl+C` copies while enforcing app exclusions.
+   Wayland apps (Chrome, Firefox, GTK, Electron, LibreOffice, VS Code, etc.) with
+   generous startup timeouts, self-PID filtering, stale-node clear protection,
+   U+FFFC rich-text timeout fallback, and calibrated screen coordinates.
+2. Wayland `data-control` (`wl-paste --primary --watch` / `wl-paste --watch`): catches
+   selections & `Ctrl+C` copies on Wayland compositors (Hyprland, Sway, wlroots,
+   Niri, COSMIC, KDE Plasma 6) even when PopupClip does not hold focus, plus fast
+   async `PRIMARY` clear polling (`wl-paste --primary --list-types`).
+3. Native GTK3 Wayland `SELECTION_PRIMARY` & `SELECTION_CLIPBOARD` `owner-change`:
+   fallback for compositors without `data-control`.
 """
 
 from __future__ import annotations
 
 from collections import deque
 import os
+import threading
 import time
 from typing import Any, Callable
 
@@ -20,12 +25,23 @@ import gi
 
 gi.require_version("Atspi", "2.0")
 gi.require_version("Gdk", "3.0")
-gi.require_version("Gio", "2.0")
 gi.require_version("GLib", "2.0")
-from gi.repository import Atspi, Gdk, Gio, GLib
+from gi.repository import Atspi, Gdk, GLib
 
 from .clipboard import ClipboardManager
 from .config import ConfigManager, is_app_excluded
+from .platform import (
+    HyprlandEventWatcher,
+    WaylandClipboardWatcher,
+    enable_accessibility_universal,
+    get_session_info,
+    has_wl_primary_selection,
+    is_accessibility_enabled_universal,
+    query_compositor_active_window,
+    query_compositor_active_window_id,
+    query_compositor_pointer,
+    query_compositor_screen_size,
+)
 from .positioning import (
     SelectionAnchor,
     compute_coordinate_scale,
@@ -33,16 +49,15 @@ from .positioning import (
     get_gdk_screen_metrics,
     is_point_inside_rects,
     primary_monitor_anchor,
-    query_gnome_shell_screen_size,
 )
 
-# Short, stale-safe cap for XWayland PRIMARY button-release polling (~360ms max)
-BUTTON_POLL_MS = 45
-BUTTON_POLL_MAX_TICKS = 8
 ACTIVE_WATCH_MS = 80
 DISMISS_GRACE_SEC = 0.15
 PRIMARY_FALLBACK_TIMEOUT_MS = 150
-_A11Y_SETTINGS = None
+UNTRACKED_POINTER_GRACE_SEC = 0.65
+UNTRACKED_POINTER_ESCAPE_PX = 150
+UNTRACKED_HOVER_LEAVE_DISMISS_SEC = 0.45
+UNTRACKED_IDLE_DISMISS_SEC = 4.5
 
 _PRUNED_SCAN_ROLES = frozenset(
     {
@@ -81,6 +96,12 @@ _SKIP_WAKEUP_APPS = frozenset(
         "xdg-desktop-portal-gtk",
         "update-notifier",
         "evolution-alarm-notify",
+        "waybar",
+        "swaync",
+        "plasmashell",
+        "avalos-taskbar",
+        "avalos-desktop",
+        "avalos-flyouts",
     }
 )
 
@@ -276,47 +297,20 @@ def find_selected_text_node_in_frame(
     return None, 0, 0, saw_awake_document, (not truncated)
 
 
-def _get_a11y_settings():
-    global _A11Y_SETTINGS
-    if _A11Y_SETTINGS is None:
-        _A11Y_SETTINGS = Gio.Settings.new("org.gnome.desktop.interface")
-    return _A11Y_SETTINGS
-
-
 def is_accessibility_enabled() -> bool:
-    try:
-        return bool(_get_a11y_settings().get_boolean("toolkit-accessibility"))
-    except Exception:
-        return False
+    return is_accessibility_enabled_universal()
 
 
 def enable_accessibility() -> bool:
-    try:
-        _get_a11y_settings().set_boolean("toolkit-accessibility", True)
-        return True
-    except Exception:
-        return False
+    return enable_accessibility_universal()
 
 
 def get_pointer_position_and_state() -> tuple[int, int, int]:
-    """Returns (x, y, modifier_mask) from GDK seat pointer."""
-    display = Gdk.Display.get_default()
-    if display is None:
-        return 0, 0, 0
-    seat = display.get_default_seat()
-    pointer = seat.get_pointer() if seat else None
-    if pointer is None:
-        return 0, 0, 0
-    _screen, x, y = pointer.get_position()
-    root = Gdk.get_default_root_window()
-    state = 0
-    if root is not None:
-        try:
-            _win, _rx, _ry, mod = root.get_device_position(pointer)
-            state = int(mod)
-        except Exception:
-            state = 0
-    return int(x), int(y), state
+    """Returns (x, y, 0) from Wayland compositor IPC when available, or (0, 0, 0)."""
+    comp_ptr = query_compositor_pointer()
+    if comp_ptr is not None:
+        return int(comp_ptr[0]), int(comp_ptr[1]), 0
+    return 0, 0, 0
 
 
 def validate_screen_point(raw_x: int, raw_y: int) -> tuple[int, int] | None:
@@ -367,6 +361,7 @@ class SelectionMonitor:
         is_bar_hovered: Callable[[], bool] | None = None,
         is_point_on_any_popup: Callable[[int, int], bool] | None = None,
         has_any_popup_visible: Callable[[], bool] | None = None,
+        has_popover_visible: Callable[[], bool] | None = None,
     ):
         self._config = config
         self._clipboard = clipboard
@@ -375,26 +370,25 @@ class SelectionMonitor:
         self._is_bar_hovered = is_bar_hovered
         self._is_point_on_any_popup = is_point_on_any_popup
         self._has_any_popup_visible = has_any_popup_visible
+        self._has_popover_visible = has_popover_visible
         self._own_pid = os.getpid()
 
         self._atspi_listener = None
         self._dismiss_listener = None
         self._mouse_listener = None
+        self._wl_watcher: WaylandClipboardWatcher | None = None
+        self._hypr_watcher: HyprlandEventWatcher | None = None
         self._atspi_active = False
         self._primary_sig_id = 0
         self._clipboard_sig_id = 0
 
         self._debounce_id = 0
-        self._button_poll_id = 0
         self._active_watch_id = 0
         self._wakeup_timer_id = 0
         self._ufffc_timer_id = 0
         self._ufffc_seq = 0
         self._stopped = False
         self._active_watch_ticks = 0
-        self._poll_ticks = 0
-        self._poll_last_xy: tuple[int, int] = (0, 0)
-        self._poll_static_ticks = 0
         self._pending_payload: tuple[str, SelectionAnchor | None, str, str] | None = None
 
         self._last_emitted_text = ""
@@ -405,6 +399,14 @@ class SelectionMonitor:
         self._active_selection_node = None
         self._active_selection_frame = None
         self._active_frame_observed_active = False
+        self._active_window_id: str | None = None
+        self._watch_wl_primary = False
+        self._wl_primary_probe_inflight = False
+        self._wl_primary_probe_seq = 0
+        self._active_anchor_xy: tuple[int, int] | None = None
+        self._untracked_shown_at = 0.0
+        self._untracked_was_hovered = False
+        self._untracked_unhovered_since = 0.0
         self._woke_frames_at: dict[str, float] = {}
         self._last_app_name = ""
         self._last_app_time = 0.0
@@ -414,9 +416,7 @@ class SelectionMonitor:
         self._shell_screen_gdk_key: tuple[int, int, int] | None = None
         self._last_atspi_mouse: tuple[int, int, float] = (0, 0, 0.0)
         self._last_valid_atspi_anchor: tuple[SelectionAnchor, float, str] | None = None
-        self._stale_x11_pointer: tuple[int, int] | None = None
         self._current_own_rect: tuple[int, int, int, int] | None = None
-        self._recent_own_rects: list[tuple[int, int, int, int]] = []
 
     @property
     def last_app_name(self) -> str:
@@ -426,13 +426,37 @@ class SelectionMonitor:
         gdk_key = get_gdk_screen_metrics()
         if self._shell_screen_gdk_key != gdk_key:
             self._shell_screen_gdk_key = gdk_key
-            self._shell_screen_size = query_gnome_shell_screen_size()
+            self._shell_screen_size = query_compositor_screen_size()
         return self._shell_screen_size
+
+    def _on_compositor_window_changed(self, app_class: str) -> None:
+        if self._stopped:
+            return
+        if app_class:
+            self._last_app_name = app_class
+            self._last_app_time = time.monotonic()
+        if self._has_any_popup_visible and not self._has_any_popup_visible():
+            return
+        now = time.monotonic()
+        if (now - self._last_emitted_at) < DISMISS_GRACE_SEC or self._pending_payload is not None:
+            return
+        self._emit_cleared_now(focus_lost=True)
 
     def start(self) -> None:
         self._stopped = False
         self._get_shell_screen_size()
         self.ensure_atspi_started()
+        session = get_session_info()
+        if session.use_wl_clipboard:
+            self._wl_watcher = WaylandClipboardWatcher(
+                on_primary_changed=lambda: self._on_primary_owner_change(None, None),
+                on_clipboard_changed=lambda: self._on_clipboard_owner_change(None, None),
+            )
+            if self._wl_watcher.start():
+                print("[PopupClip] Wayland data-control watcher activo (wl-paste --watch).")
+        if session.compositor == "hyprland":
+            self._hypr_watcher = HyprlandEventWatcher(self._on_compositor_window_changed)
+            self._hypr_watcher.start()
         self._primary_sig_id = self._clipboard.primary_widget.connect(
             "owner-change", self._on_primary_owner_change
         )
@@ -441,20 +465,14 @@ class SelectionMonitor:
         )
 
     def note_own_window_rect(self, x: int, y: int, width: int, height: int) -> None:
-        """Tracks PopupClip's current and recent XWayland window rects."""
+        """Tracks PopupClip's current Wayland LayerShell overlay rect."""
         if width > 0 and height > 0:
             self._current_own_rect = (x, y, width, height)
-            self._recent_own_rects = [(x, y, width, height), *self._recent_own_rects[:4]]
 
-    def note_popup_hidden(self, rect: tuple[int, int, int, int] | None = None) -> None:
-        """Records XWayland pointer & window rect as a PopupClip window hides, and stops active watcher."""
+    def note_popup_hidden(self, _rect: tuple[int, int, int, int] | None = None) -> None:
+        """Clears active window tracking and stops active watcher when a PopupClip popup hides."""
         self._stop_active_watch()
         self._current_own_rect = None
-        if rect is not None:
-            self._recent_own_rects = [rect, *self._recent_own_rects[:4]]
-        px, py, _ = get_pointer_position_and_state()
-        if px != 0 or py != 0:
-            self._stale_x11_pointer = (px, py)
 
     def _cancel_ufffc_timer(self) -> None:
         self._ufffc_seq += 1
@@ -471,6 +489,9 @@ class SelectionMonitor:
         self._active_selection_node = None
         self._active_selection_frame = None
         self._active_frame_observed_active = False
+        self._active_window_id = None
+        self._watch_wl_primary = False
+        self._active_anchor_xy = None
         self._current_own_rect = None
         self._action_cooldown_until = time.monotonic() + 0.30
 
@@ -479,22 +500,69 @@ class SelectionMonitor:
         self._active_frame_observed_active = _frame_has_active_state(frame) if frame is not None else False
 
     def _start_active_watch(self) -> None:
-        """Runs a lightweight 80ms poll ONLY while a PopupClip popup is visible to catch instant deselects
-        and window switches while keeping the bar visible as long as the text remains selected."""
+        """Runs a lightweight 80ms poll ONLY while a PopupClip popup is visible to catch instant deselects,
+        Wayland PRIMARY clears, compositor focus switches, and non-AT-SPI cursor departure."""
         self._stop_active_watch()
         if self._stopped:
             return
         if self._has_any_popup_visible and not self._has_any_popup_visible():
             return
-        if self._active_selection_node is None and self._active_selection_frame is None:
+        has_any_watch = (
+            self._active_selection_node is not None
+            or self._active_selection_frame is not None
+            or self._watch_wl_primary
+            or self._active_window_id is not None
+            or self._active_anchor_xy is not None
+        )
+        if not has_any_watch:
             return
+        now = time.monotonic()
         self._active_watch_ticks = 0
+        self._untracked_shown_at = now
+        self._untracked_was_hovered = False
+        self._untracked_unhovered_since = now
+        self._wl_primary_probe_seq += 1
+        self._wl_primary_probe_inflight = False
         self._active_watch_id = GLib.timeout_add(ACTIVE_WATCH_MS, self._poll_active_selection)
 
     def _stop_active_watch(self) -> None:
+        self._wl_primary_probe_seq += 1
+        self._wl_primary_probe_inflight = False
         if self._active_watch_id:
             GLib.source_remove(self._active_watch_id)
             self._active_watch_id = 0
+
+    def _probe_wl_primary_async(self) -> None:
+        if self._wl_primary_probe_inflight or self._stopped:
+            return
+        self._wl_primary_probe_inflight = True
+        seq = self._wl_primary_probe_seq
+
+        def worker() -> None:
+            still_has = has_wl_primary_selection()
+
+            def finish() -> bool:
+                self._wl_primary_probe_inflight = False
+                if self._stopped or seq != self._wl_primary_probe_seq:
+                    return GLib.SOURCE_REMOVE
+                if not still_has and self._watch_wl_primary and self._pending_payload is None:
+                    # Do not dismiss if a tracked AT-SPI node still genuinely holds a live selection
+                    if self._active_selection_node is not None and self._check_active_node_still_selected():
+                        return GLib.SOURCE_REMOVE
+                    self._watch_wl_primary = False
+                    self._emit_cleared_now()
+                return GLib.SOURCE_REMOVE
+
+            GLib.idle_add(finish)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @staticmethod
+    def _dist_to_rect(px: int, py: int, rect: tuple[int, int, int, int]) -> float:
+        rx, ry, rw, rh = rect
+        dx = max(rx - px, 0, px - (rx + rw))
+        dy = max(ry - py, 0, py - (ry + rh))
+        return (dx * dx + dy * dy) ** 0.5
 
     def _read_active_node_selection_text(self, *, max_chars: int = 64) -> str | None:
         """Returns a bounded slice of selected text from `_active_selection_node`, or None if deselected."""
@@ -560,13 +628,30 @@ class SelectionMonitor:
         if self._pending_payload is not None:
             return GLib.SOURCE_CONTINUE
 
+        # 1) Compositor active window ID changed or focus lost (distinguishes same-class windows like 2x foot)
+        if self._active_window_id is not None:
+            cur_wid = query_compositor_active_window_id()
+            if cur_wid is not None and cur_wid != self._active_window_id:
+                self._active_watch_id = 0
+                self._active_window_id = None
+                self._active_selection_node = None
+                self._bind_active_frame(None)
+                self._emit_cleared_now(focus_lost=True)
+                return GLib.SOURCE_REMOVE
+
+        # 2) AT-SPI frame deactivation check
         if not self._check_active_frame_still_active():
             self._active_watch_id = 0
             self._active_selection_node = None
             self._bind_active_frame(None)
-            self._emit_cleared_now()
+            self._emit_cleared_now(focus_lost=True)
             return GLib.SOURCE_REMOVE
 
+        # 3) Wayland PRIMARY cleared check (~160ms async, zero main-loop block)
+        if self._watch_wl_primary and (self._active_watch_ticks % 2 == 0):
+            self._probe_wl_primary_async()
+
+        # 4) AT-SPI live selection node check
         if self._active_selection_node is not None:
             if not self._check_active_node_still_selected():
                 # Before dismissing, check if Chrome/SPA re-rendered or moved selection to another node
@@ -588,8 +673,7 @@ class SelectionMonitor:
                 return GLib.SOURCE_REMOVE
             return GLib.SOURCE_CONTINUE
 
-        # Late-wakeup discovery with backoff: if Chrome/Electron just woke up after wake_atspi_frame(),
-        # bind the live selected text node. ONLY dismiss on 0 selections if the scan completed without truncation!
+        # 5) Late-wakeup AT-SPI discovery for Chrome/Electron
         if self._active_selection_frame is not None and self._active_watch_ticks in (2, 5, 10, 20):
             _safe_clear_cache(self._active_selection_frame)
             found_node, _s, _e, saw_doc, scan_complete = find_selected_text_node_in_frame(
@@ -602,6 +686,50 @@ class SelectionMonitor:
             elif saw_doc and scan_complete:
                 self._active_watch_id = 0
                 self._bind_active_frame(None)
+                self._emit_cleared_now()
+                return GLib.SOURCE_REMOVE
+
+        # 6) Non-AT-SPI fallback (e.g. Wayland terminals like foot/kitty/alacritty that retain PRIMARY
+        # even after clicking inside the same window to clear the visual highlight):
+        # dismiss cleanly when user moves pointer away from selection & bar, leaves after hovering, or ignores bar.
+        if self._active_selection_frame is None and not (
+            self._has_popover_visible and self._has_popover_visible()
+        ):
+            now = time.monotonic()
+            hovered = bool(self._is_bar_hovered and self._is_bar_hovered())
+            if hovered:
+                self._untracked_was_hovered = True
+                self._untracked_unhovered_since = now
+                return GLib.SOURCE_CONTINUE
+
+            if self._untracked_was_hovered and (now - self._untracked_unhovered_since) >= UNTRACKED_HOVER_LEAVE_DISMISS_SEC:
+                self._active_watch_id = 0
+                self._emit_cleared_now()
+                return GLib.SOURCE_REMOVE
+
+            elapsed = now - self._untracked_shown_at
+            if elapsed >= UNTRACKED_POINTER_GRACE_SEC:
+                comp_ptr = query_compositor_pointer()
+                if comp_ptr is not None and (comp_ptr[0] > 0 or comp_ptr[1] > 0):
+                    px, py = comp_ptr
+                    far_from_bar = (
+                        self._current_own_rect is None
+                        or self._dist_to_rect(px, py, self._current_own_rect) > UNTRACKED_POINTER_ESCAPE_PX
+                    )
+                    far_from_anchor = True
+                    if self._active_anchor_xy is not None:
+                        ax, ay = self._active_anchor_xy
+                        far_from_anchor = (((px - ax) ** 2 + (py - ay) ** 2) ** 0.5) > UNTRACKED_POINTER_ESCAPE_PX
+                    if far_from_bar and far_from_anchor:
+                        self._active_watch_id = 0
+                        self._emit_cleared_now()
+                        return GLib.SOURCE_REMOVE
+
+            if (
+                int(self._config.get("auto_hide_ms", 0) or 0) <= 0
+                and (now - self._untracked_unhovered_since) >= UNTRACKED_IDLE_DISMISS_SEC
+            ):
+                self._active_watch_id = 0
                 self._emit_cleared_now()
                 return GLib.SOURCE_REMOVE
 
@@ -785,7 +913,7 @@ class SelectionMonitor:
 
             self._atspi_active = True
             self._wakeup_timer_id = GLib.timeout_add(300, self._wake_desktop_frames_once)
-            print("[PopupClip] AT-SPI2 selection monitor activo (Wayland + XWayland).")
+            print("[PopupClip] AT-SPI2 selection monitor activo (Wayland).")
             return True
         except Exception as exc:
             self._atspi_active = False
@@ -987,7 +1115,7 @@ class SelectionMonitor:
                 self._schedule_emit(chosen_text, anchor, "atspi", app_name)
 
             # In Firefox/Chrome/LibreOffice rich text, AT-SPI may emit U+FFFC for embedded objects.
-            # Try PRIMARY selection with a short timeout guard so a stalled X11 request never drops the event!
+            # Try PRIMARY selection with a short timeout guard so a stalled request never drops the event!
             if "\ufffc" in selected:
                 fallback_clean = selected.replace("\ufffc", "").strip()
                 resolved = {"done": False}
@@ -1045,6 +1173,17 @@ class SelectionMonitor:
             return
         self._emit_cleared_now()
 
+    def _resolve_active_app_if_missing(self, app_name: str) -> tuple[str, tuple[int, int, int, int] | None]:
+        """Resolves focused app name/rect via compositor IPC when AT-SPI did not supply one."""
+        if app_name:
+            return app_name, None
+        comp_win = query_compositor_active_window()
+        if comp_win is not None and comp_win[0]:
+            self._last_app_name = comp_win[0]
+            self._last_app_time = time.monotonic()
+            return comp_win[0], comp_win[1]
+        return "", (comp_win[1] if comp_win is not None else None)
+
     def _on_primary_owner_change(self, _clipboard, _event) -> None:
         if self._stopped or not self._config.get("enabled", True) or not self._config.get("trigger_on_primary", True):
             return
@@ -1055,7 +1194,7 @@ class SelectionMonitor:
             if self._stopped:
                 return
             if not text or not text.strip():
-                # Selection was cleared in GTK/XWayland/Wayland app -> cancel pending primary or dismiss immediately
+                # Selection was cleared in Wayland app -> cancel pending primary or dismiss immediately
                 if self._pending_payload is not None:
                     if self._pending_payload[2] == "primary":
                         self._pending_payload = None
@@ -1066,34 +1205,43 @@ class SelectionMonitor:
                     if self._active_selection_node is None or not self._check_active_node_still_selected():
                         self._emit_cleared_now()
                 return
-            if self._clipboard.has_active_toplevel_focus() or self._is_recent_excluded_app():
+            if self._clipboard.has_active_toplevel_focus():
                 return
-            self._schedule_emit(text, None, "primary", "")
+            comp_app, _ = self._resolve_active_app_if_missing("")
+            if (comp_app and self._is_excluded(comp_app)) or (not comp_app and self._is_recent_excluded_app()):
+                return
+            self._schedule_emit(text, None, "primary", comp_app)
 
         self._clipboard.read_primary_async(on_text)
 
     def _on_clipboard_owner_change(self, _clipboard, _event) -> None:
         if self._stopped or not self._config.get("enabled", True) or not self._config.get("trigger_on_clipboard", False):
             return
-        if self._clipboard.has_active_toplevel_focus() or self._is_recent_excluded_app():
+        if self._clipboard.has_active_toplevel_focus():
             return
 
         def on_text(text: str) -> None:
             if self._stopped or not text or not text.strip():
                 return
-            if self._clipboard.has_active_toplevel_focus() or self._is_recent_excluded_app():
+            if self._clipboard.has_active_toplevel_focus():
                 return
             if self._clipboard.is_own_recent_write(text):
                 return
-            self._schedule_emit(text, None, "clipboard", "")
+            comp_app, _ = self._resolve_active_app_if_missing("")
+            if (comp_app and self._is_excluded(comp_app)) or (not comp_app and self._is_recent_excluded_app()):
+                return
+            self._schedule_emit(text, None, "clipboard", comp_app)
 
         self._clipboard.read_clipboard_async(on_text)
 
-    def _emit_cleared_now(self) -> None:
+    def _emit_cleared_now(self, *, focus_lost: bool = False) -> None:
         self._stop_active_watch()
         if self._stopped or self._pending_payload is not None:
             return
-        self._on_selection_cleared()
+        try:
+            self._on_selection_cleared(focus_lost=focus_lost)
+        except TypeError:
+            self._on_selection_cleared()
 
     def _schedule_emit(
         self,
@@ -1130,47 +1278,27 @@ class SelectionMonitor:
         self._debounce_id = 0
         if self._pending_payload is None:
             return GLib.SOURCE_REMOVE
-
-        _, _, source_kind, _ = self._pending_payload
-
-        if source_kind == "primary":
-            px, py, mod_state = get_pointer_position_and_state()
-            button1_down = (mod_state & int(Gdk.ModifierType.BUTTON1_MASK)) != 0
-            if button1_down:
-                self._poll_ticks = 0
-                self._poll_last_xy = (px, py)
-                self._poll_static_ticks = 0
-                self._button_poll_id = GLib.timeout_add(BUTTON_POLL_MS, self._poll_button_release)
-                return GLib.SOURCE_REMOVE
-
         self._flush_pending()
         return GLib.SOURCE_REMOVE
 
-    def _poll_button_release(self) -> bool:
-        self._poll_ticks += 1
-        px, py, mod_state = get_pointer_position_and_state()
-        button1_down = (mod_state & int(Gdk.ModifierType.BUTTON1_MASK)) != 0
-
-        if (px, py) == self._poll_last_xy:
-            self._poll_static_ticks += 1
-        else:
-            self._poll_last_xy = (px, py)
-            self._poll_static_ticks = 0
-
-        if not button1_down or self._poll_static_ticks >= 2 or self._poll_ticks >= BUTTON_POLL_MAX_TICKS:
-            self._button_poll_id = 0
-            self._flush_pending()
-            return GLib.SOURCE_REMOVE
-        return GLib.SOURCE_CONTINUE
-
-    def _resolve_fallback_anchor(self) -> SelectionAnchor:
+    def _resolve_fallback_anchor(
+        self,
+        *,
+        active_window_rect: tuple[int, int, int, int] | None = None,
+    ) -> SelectionAnchor:
         # 1. Recent valid AT-SPI selection anchor (e.g. multi-paragraph selection where PRIMARY fired last)
         if self._last_valid_atspi_anchor is not None:
             saved_anchor, saved_at, _saved_app = self._last_valid_atspi_anchor
             if (time.monotonic() - saved_at) <= 1.2:
                 return saved_anchor
 
-        # 2. Fresh AT-SPI mouse release coordinate calibrated to GDK XWayland space
+        # 2. Live Wayland compositor pointer via IPC (e.g. Hyprland `cursorpos`)
+        comp_ptr = query_compositor_pointer()
+        if comp_ptr is not None and (comp_ptr[0] > 0 or comp_ptr[1] > 0):
+            cx, cy = int(comp_ptr[0]), int(comp_ptr[1])
+            return SelectionAnchor(cx, cy, cy, "compositor_pointer", f"ipc_ptr=({cx},{cy})")
+
+        # 3. Fresh AT-SPI mouse release coordinate calibrated to GDK logical space
         mx, my, mt = self._last_atspi_mouse
         if (time.monotonic() - mt) <= 2.0 and (mx > 0 or my > 0):
             gdk_w, gdk_h, max_scale = get_gdk_screen_metrics()
@@ -1187,18 +1315,20 @@ class SelectionMonitor:
             cx, cy = int(round(mx * sx)), int(round(my * sy))
             return SelectionAnchor(cx, cy, cy, "atspi_mouse", f"mouse=({mx},{my})->({cx},{cy})")
 
-        # 3. XWayland pointer — ONLY if it's NOT zero, NOT frozen at hide pos, AND NOT inside
-        # PopupClip's own recent window rects (eliminates the "cada vez más arriba" climbing loop!)
-        ptr_x, ptr_y, _ = get_pointer_position_and_state()
-        is_zero = (ptr_x == 0 and ptr_y == 0)
-        is_frozen = self._stale_x11_pointer is not None and (ptr_x, ptr_y) == self._stale_x11_pointer
-        is_inside_own = is_point_inside_rects(ptr_x, ptr_y, self._recent_own_rects, padding=40)
-        if not is_zero and not is_frozen and not is_inside_own:
-            return SelectionAnchor(ptr_x, ptr_y, ptr_y, "pointer", f"ptr=({ptr_x},{ptr_y})")
+        # 4. Focused window top-center via compositor IPC (e.g. Sway/Niri where cursorpos is unavailable)
+        win_rect = active_window_rect
+        if win_rect is None:
+            active_win = query_compositor_active_window()
+            win_rect = active_win[1] if active_win is not None else None
+        if win_rect is not None:
+            wx, wy, ww, wh = win_rect
+            cx = wx + ww // 2
+            cy = wy + min(110, max(32, wh // 4))
+            return SelectionAnchor(cx, cy, cy, "compositor_window", f"win=({wx},{wy},{ww}x{wh})")
 
-        # 4. Clean predictable non-climbing anchor on primary monitor
+        # 5. Clean predictable anchor on primary monitor
         fx, fy = primary_monitor_anchor(y_offset=110)
-        return SelectionAnchor(fx, fy, fy, "fallback", f"rejected_stale_ptr=({ptr_x},{ptr_y})")
+        return SelectionAnchor(fx, fy, fy, "fallback", "primary_monitor")
 
     def _flush_pending(self) -> None:
         payload = self._pending_payload
@@ -1209,6 +1339,13 @@ class SelectionMonitor:
         text, anchor, source_kind, app_name = payload
         if not self._config.get("enabled", True):
             return
+
+        # Resolve focused app from compositor IPC BEFORE checking exclusions so switching out of
+        # an excluded app (e.g. KeePassXC -> foot) never gets blocked by stale `_last_app_name`.
+        comp_rect: tuple[int, int, int, int] | None = None
+        if not app_name:
+            app_name, comp_rect = self._resolve_active_app_if_missing("")
+
         if self._is_excluded(app_name) or (not app_name and self._is_recent_excluded_app()):
             return
 
@@ -1265,16 +1402,21 @@ class SelectionMonitor:
         if app_name:
             self._active_selection_app = app_name
 
-        resolved = anchor if anchor is not None else self._resolve_fallback_anchor()
+        resolved = anchor if anchor is not None else self._resolve_fallback_anchor(active_window_rect=comp_rect)
         print(
             f"[PopupClip] Pos(app='{app_name or source_kind}', method={resolved.method}, "
             f"xy=({resolved.x},{resolved.top_y}..{resolved.bottom_y}), {resolved.raw_info})"
         )
 
+        self._active_window_id = query_compositor_active_window_id()
+        self._watch_wl_primary = bool(
+            get_session_info().use_wl_clipboard and source_kind in ("primary", "atspi")
+        )
+        self._active_anchor_xy = (resolved.x, resolved.top_y)
+
         self._clipboard.record_history(text)
         self._on_selection(text, resolved.x, resolved.top_y, resolved.bottom_y, source_kind)
-        if self._active_selection_node is not None or self._active_selection_frame is not None:
-            self._start_active_watch()
+        self._start_active_watch()
 
     def summon_manually(self) -> None:
         """Invokes PopupClip with current PRIMARY selection or CLIPBOARD."""
@@ -1307,18 +1449,19 @@ class SelectionMonitor:
         if disc_app:
             self._active_selection_app = disc_app
         resolved = disc_anchor if disc_anchor is not None else self._resolve_fallback_anchor()
+        self._active_window_id = query_compositor_active_window_id()
+        self._watch_wl_primary = bool(
+            get_session_info().use_wl_clipboard and source_kind == "manual-primary"
+        )
+        self._active_anchor_xy = (resolved.x, resolved.top_y)
         self._clipboard.record_history(text)
         self._on_selection(text, resolved.x, resolved.top_y, resolved.bottom_y, source_kind)
-        if self._active_selection_node is not None or self._active_selection_frame is not None:
-            self._start_active_watch()
+        self._start_active_watch()
 
     def _clear_timers(self) -> None:
         if self._debounce_id:
             GLib.source_remove(self._debounce_id)
             self._debounce_id = 0
-        if self._button_poll_id:
-            GLib.source_remove(self._button_poll_id)
-            self._button_poll_id = 0
 
     def stop(self) -> None:
         self._stopped = True
@@ -1356,6 +1499,12 @@ class SelectionMonitor:
                 pass
             self._atspi_listener = None
             self._atspi_active = False
+        if self._wl_watcher is not None:
+            self._wl_watcher.stop()
+            self._wl_watcher = None
+        if self._hypr_watcher is not None:
+            self._hypr_watcher.stop()
+            self._hypr_watcher = None
         if self._primary_sig_id:
             self._clipboard.primary_widget.disconnect(self._primary_sig_id)
             self._primary_sig_id = 0

@@ -57,7 +57,7 @@ def show_about_dialog(parent: Gtk.Window | None = None, *, event_time: int = 0) 
     dialog.set_comments(
         tr(
             __description__,
-            "Floating action bar on text selection (web search, plain-text copy, instant translation, open links, and sequential send-to), integrated with GNOME, Wayland, XWayland, and the clipboard.",
+            "100% native Wayland floating action bar on text selection (web search, plain-text copy, instant translation, open links, and sequential send-to) for GNU/Linux desktops.",
         )
     )
     dialog.set_copyright(__copyright__)
